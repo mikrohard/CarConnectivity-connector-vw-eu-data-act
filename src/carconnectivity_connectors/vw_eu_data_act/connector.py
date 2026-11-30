@@ -25,7 +25,7 @@ from carconnectivity.errors import AuthenticationError, RetrievalError, TooManyR
 from carconnectivity.util import config_remove_credentials
 from carconnectivity.units import Energy, EnergyConsumption, FuelConsumption, Length, Power, Speed, Temperature
 from carconnectivity.attributes import (BooleanAttribute, DateAttribute, DurationAttribute, EnergyAttribute, EnumAttribute,
-                                         FloatAttribute)
+                                         FloatAttribute, LevelAttribute, TemperatureAttribute)
 from carconnectivity.climatization import Climatization
 from carconnectivity.vehicle import GenericVehicle, ElectricVehicle, CombustionVehicle
 from carconnectivity.drive import CombustionDrive, DieselDrive, ElectricDrive, GenericDrive
@@ -147,6 +147,11 @@ def _charge_rate_per_hour(value: float, unit_enum) -> "Tuple[float, Speed]":
     return value, Speed.MPH if distance == "mi" else Speed.KMH
 
 
+def _default_vehicle_name(manufacturer: "Optional[str]", vin: str) -> str:
+    """Name for a vehicle without a portal nickname, e.g. "Cupra 012345"."""
+    return f"{manufacturer} {vin[-6:]}" if manufacturer else vin
+
+
 def _filename_timestamp(name: str) -> "Optional[datetime]":
     """Parse a YYYYMMDDhhmmss segment from a dataset filename.
 
@@ -244,6 +249,27 @@ KNOWN_MAPPED_FIELDS: set[str] = {
     'range',
     'min_temperature',
     'max_temperature',
+    # Prefixed battery temperatures (Cupra Raval, issue #70): fallback for the
+    # bare min/max above.
+    'hvbatterytemperature.min_temperature',
+    'hvbatterytemperature.max_temperature',
+    # Named primary range with its unit (Cupra Raval, issue #70), preferred
+    # over the key-identified bare 'value' (see _primary_ev_range).
+    'estimatedcruisingrangeprimary.value',
+    'estimatedcruisingrangeprimary.unit',
+    'estimatedcruisingrangeprimary.state',
+    # Outdoor temperature in degC (Born, Raval), the fallback for the
+    # deci-Kelvin outside_temperature.
+    'outdoor_temperature',
+    'outdoor_temperature.outdoor_temperature',
+    # Climatisation settings, in-cabin temperature and the battery-care charge
+    # limit (mapped in _map_dataset / _map_electric).
+    'climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock',
+    'climatisation_settings.climatisation_without_hv_power',
+    'setting_climatisation_at_unlock',
+    'in_cabin_temperature.temperature',
+    'in_cabin_temperature.measurement_state',
+    'battery_care_mode.charge_bcam_threshold',
     'battery_state_report.charge_power',
     'battery_state_report.charge_rate',
     'battery_state_report.charge_rate_unit',
@@ -341,7 +367,33 @@ KNOWN_MAPPED_PREFIXES: "Tuple[str, ...]" = (
 # the dictionary. Reported by users whose vehicle sends no named range field
 # (upstream issues #12 and #33).
 KEY_PRIMARY_RANGE = '0ca40e18-0564-3eda-bcc0-7aee9ef44f04'       # "Value of the primary range"
-KEY_PRIMARY_RANGE_UNIT = '8d508462-17e7-3027-8980-cbbbc86d9496'  # "Unit of the value; type DistanceUnit"
+# "Unit of the value; type DistanceUnit". Deliberately NOT applied to the value
+# above: a UK Cupra Raval (issue #70) sends value 357 with unit MILES next to
+# estimatedcruisingrangeprimary.value 222 MILES, and 357 km = 221.8 mi. The bare
+# value is in km; this unit is the car's display unit.
+KEY_PRIMARY_RANGE_UNIT = '8d508462-17e7-3027-8980-cbbbc86d9496'
+
+
+def _numeric(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _primary_ev_range(dataset) -> "Tuple[Optional[float], Length]":
+    """Primary range of a vehicle reporting no cruising_range_* field.
+
+    Prefers the named estimatedcruisingrangeprimary.value, whose companion
+    .unit matches it, then the key-identified bare 'value', always in km (see
+    KEY_PRIMARY_RANGE_UNIT). Primary means the combustion range as soon as the
+    car has an engine, so callers only use this on a pure EV.
+    """
+    named = dataset.value_of('estimatedcruisingrangeprimary.value')
+    if _numeric(named):
+        unit = dataset.value_of('estimatedcruisingrangeprimary.unit')
+        return named, Length.MI if resolve_distance_unit(unit) == 'mi' else Length.KM
+    by_key = dataset.value_by_key(KEY_PRIMARY_RANGE)
+    if _numeric(by_key):
+        return by_key, Length.KM
+    return None, Length.KM
 
 # Portal door id -> (open_state field, locked_state field). Note the double
 # underscore in the rear-left lock field (portal quirk).
@@ -415,6 +467,32 @@ def _lock_code(value) -> "Optional[str]":
     if value == 3:
         return 'unlocked'
     return None
+
+
+_OVERALL_LOCK = {'locked': Doors.LockState.LOCKED, 'unlocked': Doors.LockState.UNLOCKED}
+
+
+def _side_doors_lock(dataset) -> "Tuple[Optional[Doors.LockState], Optional[datetime]]":
+    """Overall lock state derived from the four side doors, with the oldest of their timestamps.
+
+    Locked when every side door reporting a valid lock code is locked, unlocked
+    as soon as one is not. ``(None, None)`` when no side door reports a valid
+    code or one of them carries no timestamp (freshness cannot be compared).
+    """
+    codes, stamps = [], []
+    for door_id in ('front_left', 'front_right', 'rear_left', 'rear_right'):
+        dp = dataset.by_field(_DOOR_FIELDS[door_id][1])
+        code = _lock_code(dp.value) if dp is not None else None
+        if code is None:
+            continue
+        if dp.timestamp is None:
+            return None, None
+        codes.append(code)
+        stamps.append(dp.timestamp)
+    if not codes:
+        return None, None
+    state = Doors.LockState.UNLOCKED if 'unlocked' in codes else Doors.LockState.LOCKED
+    return state, min(stamps)
 
 
 class VWEudaChargeMode(Enum):
@@ -818,6 +896,14 @@ class Connector(BaseConnector):
                 garage.add_vehicle(vin, vehicle)
             if veh.get('nickname'):
                 vehicle.name._set_value(veh['nickname'])  # pylint: disable=protected-access
+            elif vehicle.name.value is None:
+                # Without a portal nickname the vehicle had no name, so the MQTT
+                # Home Assistant plugin sent no device name and Home Assistant
+                # named the device after the MQTT integration ("Mosquitto
+                # broker", issue #70). The portal gives no model either: fall
+                # back to the brand plus the end of the VIN, unique per car.
+                vehicle.name._set_value(_default_vehicle_name(  # pylint: disable=protected-access
+                    vehicle.manufacturer.value, vin))
         # Remove vehicles no longer present that are managed solely by us.
         for vin in set(garage.list_vehicle_vins()) - seen_vins:
             vehicle_to_remove = garage.get_vehicle(vin)
@@ -1189,6 +1275,14 @@ class Connector(BaseConnector):
 
         # Outside (ambient) temperature, reported in deci-Kelvin.
         outside = decikelvin_to_celsius(dataset.value_of('outside_temperature'))
+        if outside is None:
+            # MEB cars (Born, Raval: issue #70) send outdoor_temperature in degC
+            # instead, e.g. 12.0 next to an in-cabin 16.
+            for name in ('outdoor_temperature.outdoor_temperature', 'outdoor_temperature'):
+                celsius = dataset.value_of(name)
+                if _numeric(celsius):
+                    outside = float(celsius)
+                    break
         if outside is not None:
             _stamp(vehicle.outside_temperature, value=outside, measured=captured_at, unit=Temperature.C)
 
@@ -1205,15 +1299,49 @@ class Connector(BaseConnector):
             _stamp(vehicle.climatization.estimated_date_reached,
                 value=date_anchor + timedelta(minutes=clim_minutes), measured=captured_at)
 
-        # Flat climatisation_state -> climatization.state (issue #59). A value
-        # outside the table reads as "unknown" and is logged so it can be added.
+        # climatisation_state -> climatization.state (issue #59). Flat cars send
+        # 'off' / 'heatingAuxiliary', MEB cars the enum label
+        # 'CLIMATISATION_STATE_OFF' (issue #70): drop the prefix and the
+        # underscores before the lookup. A value outside the table reads as
+        # "unknown" and is logged so it can be added.
         clim_state = dataset.value_of('climatisation_state')
         if clim_state is not None:
-            state = _CLIMATIZATION_STATE.get(str(clim_state).strip().lower())
+            label = str(clim_state).strip().lower()
+            label = label.removeprefix('climatisation_state_').replace('_', '')
+            state = _CLIMATIZATION_STATE.get(label)
             if state is None:
                 LOG.debug("%s: unknown climatisation_state %r", vin, clim_state)
                 state = Climatization.ClimatizationState.UNKNOWN
             _stamp(vehicle.climatization.state, value=state, measured=captured_at)
+
+        # Climatisation settings, read-only. MEB cars (Cupra Raval, issue #70)
+        # send a climatisation_settings block that mirrors WeConnect's
+        # climatisationSettings field for field (target temperature, zones,
+        # climatisationWithoutExternalPower, climatizationAtUnlock), hence
+        # climatisation_without_hv_power -> climatization_without_external_power.
+        # Flat cars (SEAT Leon) send setting_climatisation_at_unlock. The target
+        # temperature stays unmapped: the Raval sends 110 and its encoding is
+        # unknown.
+        settings = vehicle.climatization.settings
+        at_unlock = dataset.value_of(
+            'climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock')
+        if not isinstance(at_unlock, bool):
+            at_unlock = dataset.value_of('setting_climatisation_at_unlock')
+        if isinstance(at_unlock, bool):
+            _stamp(settings.climatization_at_unlock, at_unlock, measured=captured_at)
+        without_power = dataset.value_of('climatisation_settings.climatisation_without_hv_power')
+        if isinstance(without_power, bool):
+            _stamp(settings.climatization_without_external_power, without_power, measured=captured_at)
+
+        # In-cabin temperature in degC (Cupra Raval, issue #70). No core model,
+        # so a connector attribute next to outside_temperature. Skipped when the
+        # companion measurement_state says the reading is not valid.
+        cabin = dataset.value_of('in_cabin_temperature.temperature')
+        cabin_state = dataset.value_of('in_cabin_temperature.measurement_state')
+        if _numeric(cabin) and cabin_state in (None, 'MEASUREMENT_STATE_VALID'):
+            _stamp(_custom_attribute(vehicle, 'inside_temperature', TemperatureAttribute,
+                                     unit=Temperature.C, precision=0.1),
+                   float(cabin), measured=captured_at, unit=Temperature.C)
 
         # 12 V (boardnet) battery voltage in volts, "current boardnet battery
         # voltage (V)" in the data dictionary (issue #59). No core model and no
@@ -1261,17 +1389,16 @@ class Connector(BaseConnector):
                 else dataset.value_of('cruising_range_primary_engine')
             e_range_unit = Length.KM
             if e_range is None and not isinstance(vehicle, CombustionVehicle):
-                # Some vehicles deliver no named range field at all: the range
-                # arrives as a bare 'value' datapoint that only its key
-                # identifies (issue #33). That key holds the *primary* range,
-                # which on anything with a combustion engine is the fuel one,
-                # so it is only trusted for a pure EV. Testing the promoted
-                # vehicle class rather than this dataset's is_phev matters: a
-                # hybrid whose snapshot happens to carry no fuel field would
-                # otherwise have its fuel range published as electric range.
-                e_range = dataset.value_by_key(KEY_PRIMARY_RANGE)
-                if resolve_distance_unit(dataset.value_by_key(KEY_PRIMARY_RANGE_UNIT)) == 'mi':
-                    e_range_unit = Length.MI
+                # Some vehicles deliver no cruising_range_* field: the range
+                # arrives as estimatedcruisingrangeprimary.* (issue #70) or as a
+                # bare 'value' datapoint that only its key identifies (issue
+                # #33). Both hold the *primary* range, which on anything with a
+                # combustion engine is the fuel one, so they are only trusted
+                # for a pure EV. Testing the promoted vehicle class rather than
+                # this dataset's is_phev matters: a hybrid whose snapshot
+                # happens to carry no fuel field would otherwise have its fuel
+                # range published as electric range.
+                e_range, e_range_unit = _primary_ev_range(dataset)
             if e_range is not None:
                 _stamp(drive.range, value=e_range, measured=captured_at, unit=e_range_unit)
                 drive.range.precision = 1
@@ -1286,23 +1413,23 @@ class Connector(BaseConnector):
         # ranges, the way the seatcupra connector builds its total. A value
         # actually reported by the portal always wins over the computed sum.
         combined = dataset.value_of('cruising_range_combined')
+        combined_unit = Length.KM
         if combined is None:
             components = [dataset.value_of(name) for name in
                           ('cruising_range_primary_engine', 'cruising_range_secondary_engine')]
-            usable = [c for c in components if isinstance(c, (int, float)) and not isinstance(c, bool)]
+            usable = [c for c in components if _numeric(c)]
             if not usable and not isinstance(vehicle, CombustionVehicle):
-                # Pure EVs that report no named range at all (the range only
-                # reaches them as the key-identified bare 'value', see
-                # KEY_PRIMARY_RANGE) have no component to sum, yet their total
+                # Pure EVs that report no cruising_range_* field (see
+                # _primary_ev_range) have no component to sum, yet their total
                 # range is simply that single drive's range. Same restriction as
-                # the drive-level mapping: the key holds the *primary* range,
-                # which is the combustion one as soon as there is an engine.
-                by_key = dataset.value_by_key(KEY_PRIMARY_RANGE)
-                if isinstance(by_key, (int, float)) and not isinstance(by_key, bool):
-                    usable = [by_key]
+                # the drive-level mapping: it is the *primary* range, which is
+                # the combustion one as soon as there is an engine.
+                ev_range, ev_unit = _primary_ev_range(dataset)
+                if ev_range is not None:
+                    usable, combined_unit = [ev_range], ev_unit
             combined = sum(usable) if usable else None
         if combined is not None:
-            _stamp(vehicle.drives.total_range, value=combined, measured=captured_at, unit=Length.KM)
+            _stamp(vehicle.drives.total_range, value=combined, measured=captured_at, unit=combined_unit)
             vehicle.drives.total_range.precision = 1
 
     def _map_electric(self, vehicle: VWEudaElectricVehicle, dataset: Dataset,
@@ -1333,12 +1460,17 @@ class Connector(BaseConnector):
             _stamp(drive.range, value=drive_range, measured=captured_at, unit=Length.KM)
             drive.range.precision = 1
 
-        # Battery temperature min/max (°C)
+        # Battery temperature min/max (°C). The Cupra Raval also sends them as
+        # hvbatterytemperature.* (issue #70), used when the bare leaf is absent.
         battery: Battery = drive.battery
         tmin = dataset.value_of('min_temperature')
+        if tmin is None:
+            tmin = dataset.value_of('hvbatterytemperature.min_temperature')
         if tmin is not None:
             _stamp(battery.temperature_min, value=tmin, measured=captured_at, unit=Temperature.C)
         tmax = dataset.value_of('max_temperature')
+        if tmax is None:
+            tmax = dataset.value_of('hvbatterytemperature.max_temperature')
         if tmax is not None:
             _stamp(battery.temperature_max, value=tmax, measured=captured_at, unit=Temperature.C)
 
@@ -1430,6 +1562,14 @@ class Connector(BaseConnector):
             _stamp(_custom_attribute(vehicle.charging.settings, 'battery_care_mode', BooleanAttribute),
                    battery_care, measured=captured_at)
 
+        # Charge limit applied while battery care is on (%, 80 on the Born and
+        # the Raval). Connector attribute next to battery_care_mode.
+        care_level = dataset.value_of('battery_care_mode.charge_bcam_threshold')
+        if _numeric(care_level) and 0 < care_level <= 100:
+            _stamp(_custom_attribute(vehicle.charging.settings, 'battery_care_target_level', LevelAttribute,
+                                     minimum=0, maximum=100, precision=1),
+                   care_level, measured=captured_at)
+
         # --- Flat-format charging fields (eGolf / PHEV) ----------------------
         # Mirror the dotted battery_state_report.* / charging_state_report.* fields
         # above but use simple lower-case string enums; map them when the dotted
@@ -1510,14 +1650,19 @@ class Connector(BaseConnector):
     def _map_status(self, vehicle: "VWEudaVehicle", dataset: Dataset,
                     captured_at: "Optional[datetime]") -> None:
         """Map per-door / per-window open+lock state and lights onto CarConnectivity."""
-        # Overall central lock (flat string field).
-        lock = dataset.value_of('lock_state')
-        if isinstance(lock, str):
-            text = lock.strip().lower()
-            if text == 'locked':
-                _stamp(vehicle.doors.lock_state, Doors.LockState.LOCKED, measured=captured_at)
-            elif text == 'unlocked':
-                _stamp(vehicle.doors.lock_state, Doors.LockState.UNLOCKED, measured=captured_at)
+        # Overall central lock (flat string field). The per-door lock fields can
+        # be fresher: a SEAT Leon sent lock_state 'unlocked' at 17:39:27 and all
+        # four side doors locked at 17:42:44. When every side door reporting a
+        # lock state is newer than lock_state, the doors decide.
+        lock_dp = dataset.by_field('lock_state')
+        if lock_dp is not None and isinstance(lock_dp.value, str):
+            overall = _OVERALL_LOCK.get(lock_dp.value.strip().lower())
+            if overall is not None:
+                from_doors, oldest_door = _side_doors_lock(dataset)
+                if from_doors is not None and lock_dp.timestamp is not None \
+                        and oldest_door > lock_dp.timestamp:
+                    overall = from_doors
+                _stamp(vehicle.doors.lock_state, overall, measured=captured_at)
 
         # Per-door open + lock state.
         for door_id, (open_f, lock_f) in _DOOR_FIELDS.items():

@@ -2310,20 +2310,64 @@ def test_range_by_key_when_no_named_field(connector):
     assert drive.range.unit == Length.KM
 
 
-def test_range_by_key_honours_companion_unit(connector):
-    """The bare range has a companion 'unit' datapoint, also key-identified."""
+def test_range_by_key_stays_km_despite_companion_unit(connector):
+    """The bare range is in km even when its companion 'unit' says MILES: that
+    unit is the car's display unit (issue #70, a UK Raval sending 357 with unit
+    MILES next to estimatedcruisingrangeprimary 222 MILES)."""
     garage = connector.car_connectivity.garage
     garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
 
     ds = Dataset.from_json({"vin": VIN, "Data": [
         {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
          "value": "80"},
-        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "240"},
+        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "357"},
         {"key": KEY_PRIMARY_RANGE_UNIT, "dataFieldName": "unit", "value": "MILES"},
     ]})
     connector._map_dataset(VIN, ds)  # pylint: disable=protected-access
 
-    assert garage.get_vehicle(VIN).get_electric_drive().range.unit == Length.MI
+    vehicle = garage.get_vehicle(VIN)
+    assert vehicle.get_electric_drive().range.value == 357
+    assert vehicle.get_electric_drive().range.unit == Length.KM
+    assert vehicle.drives.total_range.unit == Length.KM
+
+
+def test_named_primary_range_wins_over_key_with_its_unit(connector):
+    """estimatedcruisingrangeprimary.value comes with a matching .unit, so it is
+    preferred over the bare key-identified value (issue #70)."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+
+    ds = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
+         "value": "80"},
+        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "357"},
+        {"key": "r1", "dataFieldName": "estimatedcruisingrangeprimary.value", "value": "222"},
+        {"key": "r2", "dataFieldName": "estimatedcruisingrangeprimary.unit", "value": "MILES"},
+    ]})
+    connector._map_dataset(VIN, ds)  # pylint: disable=protected-access
+
+    vehicle = garage.get_vehicle(VIN)
+    assert vehicle.get_electric_drive().range.value == 222
+    assert vehicle.get_electric_drive().range.unit == Length.MI
+    assert vehicle.drives.total_range.value == 222
+    assert vehicle.drives.total_range.unit == Length.MI
+
+
+def test_named_primary_range_ignored_on_phev(connector):
+    """estimatedcruisingrangeprimary is the *primary* range like the bare key:
+    the combustion one on a hybrid, never pushed onto its electric drive."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+
+    connector._map_dataset(VIN, Dataset.from_json({"vin": VIN, "Data": [  # pylint: disable=protected-access
+        {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
+         "value": "80"},
+        {"key": "f1000000-0000-0000-0000-000000000001",
+         "dataFieldName": "fuel_level_current_level", "value": "33"},
+        {"key": "r1", "dataFieldName": "estimatedcruisingrangeprimary.value", "value": "500"},
+    ]}))
+
+    assert garage.get_vehicle(VIN).get_electric_drive().range.value is None
 
 
 def test_named_range_field_wins_over_key(connector):
@@ -3132,6 +3176,11 @@ def test_leon_ehybrid_climatisation_state_and_12v_voltage(connector):
     ("ventilation", Climatization.ClimatizationState.VENTILATION),
     ("invalid", Climatization.ClimatizationState.INVALID),
     ("somethingNew", Climatization.ClimatizationState.UNKNOWN),
+    # MEB enum labels (Cupra Raval, issue #70).
+    ("CLIMATISATION_STATE_OFF", Climatization.ClimatizationState.OFF),
+    ("CLIMATISATION_STATE_HEATING", Climatization.ClimatizationState.HEATING),
+    ("CLIMATISATION_STATE_HEATING_AUXILIARY", Climatization.ClimatizationState.HEATING),
+    ("CLIMATISATION_STATE_SOMETHING_NEW", Climatization.ClimatizationState.UNKNOWN),
 ])
 def test_flat_climatisation_state_values(connector, raw, expected):
     garage = connector.car_connectivity.garage
@@ -3155,3 +3204,217 @@ def test_12v_voltage_absent_creates_no_attribute(connector):
     garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
     connector._map_dataset(VIN, _flat_ev_dataset())  # pylint: disable=protected-access
     assert not hasattr(garage.get_vehicle(VIN), 'battery_12v_voltage')
+
+
+# --- Cupra Raval (issue #70) --------------------------------------------------
+
+RAVAL_SAMPLE = os.path.join(os.path.dirname(__file__), "raval_sample_dataset.json")
+
+
+def _load_raval() -> Dataset:
+    with open(RAVAL_SAMPLE, "r", encoding="utf-8") as fh:
+        return Dataset.from_json(json.load(fh))
+
+
+def test_raval_export_premise():
+    """Premise of issue #70, locked against future edits of the fixture: the
+    bare range is the km twin of the named primary range in miles, and both
+    unit fields say MILES."""
+    ds = _load_raval()
+    assert ds.value_by_key(KEY_PRIMARY_RANGE) == 357
+    assert ds.value_by_key(KEY_PRIMARY_RANGE_UNIT) == "MILES"
+    assert ds.value_of("estimatedcruisingrangeprimary.value") == 222
+    assert ds.value_of("estimatedcruisingrangeprimary.unit") == "MILES"
+    assert 357 / 1.609344 == pytest.approx(222, abs=0.5)
+
+
+def test_raval_maps_end_to_end(connector):
+    """End-to-end on the redacted UK Cupra Raval export from issue #70."""
+    garage = connector.car_connectivity.garage
+    vin = _load_raval().vin
+    garage.add_vehicle(vin, VWEudaVehicle(vin=vin, garage=garage, managing_connector=connector))
+
+    connector._map_dataset(vin, _load_raval())  # pylint: disable=protected-access
+
+    v = garage.get_vehicle(vin)
+    assert isinstance(v, VWEudaElectricVehicle)
+    assert v.odometer.value == 72
+    assert v.odometer.unit == Length.MI
+    drive = v.get_electric_drive()
+    assert drive.level.value == 89
+    # Range: the named miles value, not the km bare value relabelled as miles.
+    assert drive.range.value == 222
+    assert drive.range.unit == Length.MI
+    assert v.drives.total_range.value == 222
+    assert v.drives.total_range.unit == Length.MI
+    # The bare min/max leaves win over the hvbatterytemperature.* copies.
+    assert drive.battery.temperature_min.value == 13.0
+    assert drive.battery.temperature_max.value == 13.0
+    # outdoor_temperature is already in degC.
+    assert v.outside_temperature.value == 12.0
+    assert v.climatization.state.value == Climatization.ClimatizationState.OFF
+    assert v.charging.state.value == Charging.ChargingState.OFF
+    assert v.charging.settings.target_level.value == 100
+    assert v.doors.lock_state.value == Doors.LockState.LOCKED
+    # Climatisation settings, cabin temperature and battery-care limit.
+    assert v.climatization.settings.climatization_at_unlock.value is True
+    assert v.climatization.settings.climatization_without_external_power.value is True
+    assert v.inside_temperature.value == 16.0
+    assert v.inside_temperature.tags == {'connector_custom'}
+    assert v.charging.settings.battery_care_target_level.value == 80
+    # The encoding of target_temperature (110) is unknown: left unset.
+    assert v.climatization.settings.target_temperature.value is None
+
+
+def test_hv_battery_temperatures_fallback(connector):
+    """hvbatterytemperature.* back the battery temperatures when the bare
+    min/max leaves are absent."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(  # pylint: disable=protected-access
+        ("hvbatterytemperature.min_temperature", "13.0"),
+        ("hvbatterytemperature.max_temperature", "14.0")))
+    battery = garage.get_vehicle(VIN).get_electric_drive().battery
+    assert battery.temperature_min.value == 13.0
+    assert battery.temperature_max.value == 14.0
+
+
+@pytest.mark.parametrize("field", ["outdoor_temperature", "outdoor_temperature.outdoor_temperature"])
+def test_outdoor_temperature_in_celsius(connector, field):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset((field, "26.5")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).outside_temperature.value == 26.5
+
+
+def test_outside_temperature_decikelvin_wins_over_outdoor(connector):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(  # pylint: disable=protected-access
+        ("outside_temperature", "2956"), ("outdoor_temperature", "99.0")))
+    assert garage.get_vehicle(VIN).outside_temperature.value == pytest.approx(22.5)
+
+
+def test_flat_climatisation_at_unlock(connector):
+    """SEAT Leon: the flat setting_climatisation_at_unlock backs the same setting."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(("setting_climatisation_at_unlock", "false")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).climatization.settings.climatization_at_unlock.value is False
+
+
+@pytest.mark.parametrize("state, expected", [
+    (None, 21.5),
+    ("MEASUREMENT_STATE_VALID", 21.5),
+    ("MEASUREMENT_STATE_INVALID", None),
+])
+def test_inside_temperature_respects_measurement_state(connector, state, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    fields = [("in_cabin_temperature.temperature", "21.5")]
+    if state is not None:
+        fields.append(("in_cabin_temperature.measurement_state", state))
+    connector._map_dataset(VIN, _flat_ev_dataset(*fields))  # pylint: disable=protected-access
+    attr = getattr(garage.get_vehicle(VIN), 'inside_temperature', None)
+    assert (attr.value if attr is not None else None) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [("80", 80), ("0", None), ("150", None)])
+def test_battery_care_target_level(connector, raw, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(("battery_care_mode.charge_bcam_threshold", raw)))  # pylint: disable=protected-access
+    attr = getattr(garage.get_vehicle(VIN).charging.settings, 'battery_care_target_level', None)
+    assert (attr.value if attr is not None else None) == expected
+
+
+def _lock_dataset(lock_state, lock_ts, doors, door_ts):
+    """Flat lock_state plus the four side-door lock codes (2 locked, 3 unlocked)."""
+    data = [{"key": "lk", "dataFieldName": "lock_state", "value": lock_state, "timestampUtc": lock_ts}]
+    for i, (door_id, code) in enumerate(zip(('front_left', 'front_right', 'rear_left', 'rear_right'), doors)):
+        entry = {"key": f"d{i}", "dataFieldName": _DOOR_LOCK_FIELDS[door_id], "value": code}
+        if door_ts is not None:
+            entry["timestampUtc"] = door_ts
+        data.append(entry)
+    return Dataset.from_json({"vin": VIN, "Data": data})
+
+
+_DOOR_LOCK_FIELDS = {
+    'front_left': 'locked_state_front_left_door',
+    'front_right': 'locked_state_front_right_door',
+    'rear_left': 'locked_state__rear_left_door',
+    'rear_right': 'locked_state_rear_right_door',
+}
+
+
+@pytest.mark.parametrize("lock_state, lock_ts, doors, door_ts, expected", [
+    # SEAT Leon, 2026-11-30: lock_state unlocked at 17:39, every door locked at 17:42.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("2", "2", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.LOCKED),
+    # One fresher unlocked door is enough to read unlocked.
+    ("locked", "2026-11-30T17:39:27.000Z", ("2", "3", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+    # Older door readings never override lock_state.
+    ("unlocked", "2026-11-30T17:42:44.000Z", ("2", "2", "2", "2"), "2026-11-30T17:39:27.000Z",
+     Doors.LockState.UNLOCKED),
+    # Same timestamp: lock_state keeps the say.
+    ("unlocked", "2026-11-30T17:42:44.000Z", ("2", "2", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+    # Doors without a timestamp cannot be compared: lock_state wins.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("2", "2", "2", "2"), None,
+     Doors.LockState.UNLOCKED),
+    # Invalid door codes (1) carry nothing.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("1", "1", "1", "1"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+])
+def test_overall_lock_follows_fresher_doors(connector, lock_state, lock_ts, doors, door_ts, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _lock_dataset(lock_state, lock_ts, doors, door_ts))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).doors.lock_state.value == expected
+
+
+# --- default vehicle name (issue #70) ----------------------------------------
+
+class _ListingClient:
+    """Portal stub for fetch_all: only the vehicle listing matters."""
+
+    def __init__(self, vehicles):
+        self.vehicles = vehicles
+
+    def list_vehicles(self):
+        return self.vehicles
+
+
+def _fetch(connector, vehicles, monkeypatch):
+    connector.client = _ListingClient(vehicles)
+    monkeypatch.setattr(connector, "update_vehicles", lambda: None)
+    connector.fetch_all()
+
+
+def _cupra_connector():
+    cc = CarConnectivity(config={"carConnectivity": {"connectors": []}})
+    return Connector(connector_id="test", car_connectivity=cc,
+                     config={"username": "user@example.com", "password": "secret", "brand": "CUPRA"})
+
+
+def test_vehicle_without_nickname_gets_brand_and_vin_end(monkeypatch):
+    """Without a portal nickname the MQTT Home Assistant plugin sent no device
+    name and Home Assistant called the car "Mosquitto broker" (issue #70)."""
+    connector = _cupra_connector()
+    _fetch(connector, [{"vin": "VSSZZZK1ZTP012345"}], monkeypatch)
+    vehicle = connector.car_connectivity.garage.get_vehicle("VSSZZZK1ZTP012345")
+    assert vehicle.manufacturer.value == "Cupra"
+    assert vehicle.name.value == "Cupra 012345"
+
+
+def test_portal_nickname_wins_over_default_name(monkeypatch):
+    connector = _cupra_connector()
+    vin = "VSSZZZK1ZTP012345"
+    _fetch(connector, [{"vin": vin}], monkeypatch)
+    _fetch(connector, [{"vin": vin, "nickname": "Raval"}], monkeypatch)
+    vehicle = connector.car_connectivity.garage.get_vehicle(vin)
+    assert vehicle.name.value == "Raval"
+    # A later listing without the nickname keeps it rather than reverting.
+    _fetch(connector, [{"vin": vin}], monkeypatch)
+    assert vehicle.name.value == "Raval"
