@@ -147,6 +147,11 @@ def _charge_rate_per_hour(value: float, unit_enum) -> "Tuple[float, Speed]":
     return value, Speed.MPH if distance == "mi" else Speed.KMH
 
 
+def _default_vehicle_name(manufacturer: "Optional[str]", vin: str) -> str:
+    """Name for a vehicle without a portal nickname, e.g. "Cupra 012345"."""
+    return f"{manufacturer} {vin[-6:]}" if manufacturer else vin
+
+
 def _filename_timestamp(name: str) -> "Optional[datetime]":
     """Parse a YYYYMMDDhhmmss segment from a dataset filename.
 
@@ -891,6 +896,14 @@ class Connector(BaseConnector):
                 garage.add_vehicle(vin, vehicle)
             if veh.get('nickname'):
                 vehicle.name._set_value(veh['nickname'])  # pylint: disable=protected-access
+            elif vehicle.name.value is None:
+                # Without a portal nickname the vehicle had no name, so the MQTT
+                # Home Assistant plugin sent no device name and Home Assistant
+                # named the device after the MQTT integration ("Mosquitto
+                # broker", issue #70). The portal gives no model either: fall
+                # back to the brand plus the end of the VIN, unique per car.
+                vehicle.name._set_value(_default_vehicle_name(  # pylint: disable=protected-access
+                    vehicle.manufacturer.value, vin))
         # Remove vehicles no longer present that are managed solely by us.
         for vin in set(garage.list_vehicle_vins()) - seen_vins:
             vehicle_to_remove = garage.get_vehicle(vin)

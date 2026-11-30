@@ -162,6 +162,7 @@ treats it as "no value".
 
 | EU Data Act field | CarConnectivity attribute | Notes |
 |---|---|---|
+| vehicle nickname (portal vehicle list) | `vehicle.name` | without a nickname: brand plus the last 6 VIN characters (e.g. `Cupra 012345`), so Home Assistant does not name the device after the MQTT integration |
 | `mileage.value` / `mileage` | `vehicle.odometer` | unit from `mileage.unit` |
 | `outside_temperature` / `outdoor_temperature` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C and only used when the former is absent |
 | `boardnetBatteryVoltageIndication` | `vehicle.battery_12v_voltage` | 12 V battery voltage in volts (no unit attached: the core has none for voltage); connector attribute (tag `connector_custom`), not in the core model |

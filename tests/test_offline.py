@@ -3372,3 +3372,49 @@ def test_overall_lock_follows_fresher_doors(connector, lock_state, lock_ts, door
     garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
     connector._map_dataset(VIN, _lock_dataset(lock_state, lock_ts, doors, door_ts))  # pylint: disable=protected-access
     assert garage.get_vehicle(VIN).doors.lock_state.value == expected
+
+
+# --- default vehicle name (issue #70) ----------------------------------------
+
+class _ListingClient:
+    """Portal stub for fetch_all: only the vehicle listing matters."""
+
+    def __init__(self, vehicles):
+        self.vehicles = vehicles
+
+    def list_vehicles(self):
+        return self.vehicles
+
+
+def _fetch(connector, vehicles, monkeypatch):
+    connector.client = _ListingClient(vehicles)
+    monkeypatch.setattr(connector, "update_vehicles", lambda: None)
+    connector.fetch_all()
+
+
+def _cupra_connector():
+    cc = CarConnectivity(config={"carConnectivity": {"connectors": []}})
+    return Connector(connector_id="test", car_connectivity=cc,
+                     config={"username": "user@example.com", "password": "secret", "brand": "CUPRA"})
+
+
+def test_vehicle_without_nickname_gets_brand_and_vin_end(monkeypatch):
+    """Without a portal nickname the MQTT Home Assistant plugin sent no device
+    name and Home Assistant called the car "Mosquitto broker" (issue #70)."""
+    connector = _cupra_connector()
+    _fetch(connector, [{"vin": "VSSZZZK1ZTP012345"}], monkeypatch)
+    vehicle = connector.car_connectivity.garage.get_vehicle("VSSZZZK1ZTP012345")
+    assert vehicle.manufacturer.value == "Cupra"
+    assert vehicle.name.value == "Cupra 012345"
+
+
+def test_portal_nickname_wins_over_default_name(monkeypatch):
+    connector = _cupra_connector()
+    vin = "VSSZZZK1ZTP012345"
+    _fetch(connector, [{"vin": vin}], monkeypatch)
+    _fetch(connector, [{"vin": vin, "nickname": "Raval"}], monkeypatch)
+    vehicle = connector.car_connectivity.garage.get_vehicle(vin)
+    assert vehicle.name.value == "Raval"
+    # A later listing without the nickname keeps it rather than reverting.
+    _fetch(connector, [{"vin": vin}], monkeypatch)
+    assert vehicle.name.value == "Raval"
