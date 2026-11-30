@@ -163,7 +163,7 @@ treats it as "no value".
 | EU Data Act field | CarConnectivity attribute | Notes |
 |---|---|---|
 | `mileage.value` / `mileage` | `vehicle.odometer` | unit from `mileage.unit` |
-| `outside_temperature` | `vehicle.outside_temperature` | deci-Kelvin → °C |
+| `outside_temperature` / `outdoor_temperature` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C and only used when the former is absent |
 | `boardnetBatteryVoltageIndication` | `vehicle.battery_12v_voltage` | 12 V battery voltage in volts (no unit attached: the core has none for voltage); connector attribute (tag `connector_custom`), not in the core model |
 | `locked` / `lock_state` | `vehicle.doors.lock_state` | |
 | `open_state_*` (per door) | `vehicle.doors[*].open_state` | front/rear L/R, bonnet, tailgate |
@@ -172,7 +172,8 @@ treats it as "no value".
 | `window_heating_state` (+ `_front` / `_rear`) | `vehicle.window_heatings` (overall + per element) | |
 | `parking_lights` | `vehicle.lights[parking].light_state` | |
 | `parking_brake` | `vehicle.parking_brake` | 1 → engaged, 0 → released; requires a core with `parking_brake`, skipped on older cores |
-| `cruising_range_combined` | `vehicle.drives.total_range` (km) | |
+| `cruising_range_combined` | `vehicle.drives.total_range` (km) | otherwise the sum of the per-engine ranges; on a pure EV without them, the primary range below |
+| `estimatedcruisingrangeprimary.value` / bare `value` (by key) | `drive.range` and `total_range` | pure EV only, when no `cruising_range_*` field is sent. The named field takes its unit from `estimatedcruisingrangeprimary.unit`; the bare key-identified `value` is always km, its companion `unit` being the car's display unit (a UK Cupra Raval sends 357 with unit `MILES` next to the named 222 miles) |
 
 ### Maintenance & climatisation
 
@@ -182,7 +183,7 @@ treats it as "no value".
 | `maintenance_interval__time_until_oil_change` | `maintenance.oil_service_due_at` | |
 | `maintenance_interval_distance_until_*` | `maintenance.*_due_after` (km) | |
 | `remaining_climatisation_time` | `climatization.estimated_date_reached` | minutes (flat). The dotted `remaining_climate_time` is left unmapped: the data dictionary defines it as how long the AC runs once started, not a countdown |
-| `climatisation_state` | `climatization.state` | flat; `off`, `heating` (also `heatingAuxiliary`), `cooling`, `ventilation`, `invalid`; any other value reads as unknown |
+| `climatisation_state` | `climatization.state` | `off`, `heating` (also `heatingAuxiliary`), `cooling`, `ventilation`, `invalid`, flat or as MEB enum labels (`CLIMATISATION_STATE_OFF`); any other value reads as unknown |
 
 ### Electric drive (`secondary` on PHEV, `primary` on EV)
 
@@ -191,7 +192,7 @@ treats it as "no value".
 | `battery_state_report.soc` / `state_of_charge` / `battery_level_HV.value` | `drive.level` (%) | `battery_level_HV` is the fallback when the named SoC fields are absent (reduced MEB deliveries). The charging-job copies of `battery_state_report.soc` are ignored: the data dictionary defines them as the SoC when charging started, not the current one |
 | `range` / `cruising_range_secondary_engine` | `drive.range` (km) | |
 | `long_term_data_average_electr_engine_consumption` | `drive.consumption` | kWh/1000km → kWh/100km |
-| `min_temperature` / `max_temperature` | `battery.temperature_min` / `temperature_max` (°C) | |
+| `min_temperature` / `max_temperature` | `battery.temperature_min` / `temperature_max` (°C) | `hvbatterytemperature.*` (Cupra Raval) when the bare leaves are absent |
 | `energy_contents.current_energy_content.*` | `battery.energy_content` (kWh) | deci-kWh → kWh; connector attribute (tag `connector_custom`), not in the core model |
 
 ### Combustion drive (`primary` on PHEV)

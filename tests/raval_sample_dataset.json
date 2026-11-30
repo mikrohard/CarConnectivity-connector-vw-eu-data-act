@@ -1,0 +1,646 @@
+{
+  "vin": "REDACTEDVIN000000",
+  "user_id": "00000000-0000-0000-0000-000000000000",
+  "Data": [
+    {
+      "key": "7c8ec93e-74ce-3761-985d-5580f0f4bf26",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:57:04Z"
+    },
+    {
+      "key": "3c19831c-38b8-3dc5-9ead-bb333616d925",
+      "dataFieldName": "remaining_climate_time",
+      "value": "0s"
+    },
+    {
+      "key": "45db10d7-e757-31bc-b3cb-cc3f26c03333",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:14Z"
+    },
+    {
+      "key": "87a0f15c-8795-3b25-a481-6bca979cfb8a",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.zone_front_left_enabled",
+      "value": "true"
+    },
+    {
+      "key": "d97bceed-dbfc-3282-87da-9b3551988822",
+      "dataFieldName": "battery_level_HV.is_set",
+      "value": "true"
+    },
+    {
+      "key": "29e50a87-82cc-3d99-aebb-b890052d1feb",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:12Z"
+    },
+    {
+      "key": "3f5a294b-b672-3963-83d8-bfb54e5b943d",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:59.922Z"
+    },
+    {
+      "key": "067f539c-85fe-3067-9c29-d63e177e3712",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:44.654Z"
+    },
+    {
+      "key": "25096bfe-96e0-3bcc-8c78-5ed5b72d5399",
+      "dataFieldName": "update_reason",
+      "value": "UPDATE_REASON_OTHER"
+    },
+    {
+      "key": "0901e6d5-9c06-39a2-bfab-dd9338c60352",
+      "dataFieldName": "remaining_time_finished.remaining_time_finished_value",
+      "value": "0"
+    },
+    {
+      "key": "559fd5ec-b555-374e-8c77-1c799fa94eb0",
+      "dataFieldName": "climatisation_settings.target_temperature",
+      "value": "110"
+    },
+    {
+      "key": "0fa69b72-8432-3ef4-a312-cbb2f7861dfc",
+      "dataFieldName": "parking_light_right",
+      "value": "true"
+    },
+    {
+      "key": "72e1ae0b-580f-371a-b3b7-730a66df681e",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:57:04Z"
+    },
+    {
+      "key": "c8708024-f284-3b5d-ba60-8242b9f8a76d",
+      "dataFieldName": "parkinglightstate.is_set",
+      "value": "true"
+    },
+    {
+      "key": "5c2fe31d-f7fd-3be7-929a-39cd3ab3c13e",
+      "dataFieldName": "calibration_failure_reason",
+      "value": "CALIBRATION_FAILURE_REASON_EVERYTHING_FINE"
+    },
+    {
+      "key": "ac47bec5-b25f-3287-aa83-02fe0bcb2494",
+      "dataFieldName": "charge_mode_selection_options.home_storage_charging",
+      "value": "false"
+    },
+    {
+      "key": "5ab31e3b-fd8d-3686-807f-0de95825d7c3",
+      "dataFieldName": "max_number_users",
+      "value": "6"
+    },
+    {
+      "key": "2a9de7f7-a846-3d18-9883-650de9c4e4e1",
+      "dataFieldName": "battery_level_HV.state",
+      "value": "VALID"
+    },
+    {
+      "key": "d0fea44d-fe29-3dd8-969c-d687f3f0cb77",
+      "dataFieldName": "charge_mode_selection_options.preferred_charging_times",
+      "value": "false"
+    },
+    {
+      "key": "bc85e77a-7d12-3d08-89e3-7505c752dc37",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:46:50Z"
+    },
+    {
+      "key": "0387de65-ce87-3750-b9d7-906687095200",
+      "dataFieldName": "settings.max_charge_current_ac",
+      "value": "MAX_CHARGE_CURRENT_AC_MAXIMUM"
+    },
+    {
+      "key": "82777ce0-9c46-3591-9fbc-e6d618d162da",
+      "dataFieldName": "trigger",
+      "value": "TRIGGER_NO_REASON"
+    },
+    {
+      "key": "d8d3e58b-b527-39b6-8d71-c3da9c7e2816",
+      "dataFieldName": "instrument_cluster_time",
+      "value": "2026-11-30T13:41:09.000+00:00"
+    },
+    {
+      "key": "c7828009-144b-36e9-af38-2c35e7356c34",
+      "dataFieldName": "parking_light_left",
+      "value": "true"
+    },
+    {
+      "key": "8040d6f6-7fe1-3d81-983e-271584e4177d",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:57:10.683Z"
+    },
+    {
+      "key": "fd3c9e8d-cbc3-3483-8545-39267f47bfd5",
+      "dataFieldName": "estimatedcruisingrangeprimary.state",
+      "value": "VALID"
+    },
+    {
+      "key": "47015e31-2d7f-3cda-a6c3-0dfa3123b925",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:15Z"
+    },
+    {
+      "key": "d8bc5d37-5c01-37fa-ae6d-c54405eb5f3f",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:42.225Z"
+    },
+    {
+      "key": "f25e91bb-c5f3-3e35-b54b-4bcccbdc4cb9",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:13Z"
+    },
+    {
+      "key": "74039fb6-281b-33d8-aba5-d7fb58b53525",
+      "dataFieldName": "in_cabin_temperature.temperature",
+      "value": "16"
+    },
+    {
+      "key": "a8601dd2-5b5d-3798-8a65-4f8dfbcfdb37",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled",
+      "value": "true"
+    },
+    {
+      "key": "c7ffb8a5-0dc3-3dca-bacf-153f0d3fd4fa",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:19:32.045Z"
+    },
+    {
+      "key": "0bb38c06-6c78-3675-88d4-de93d2c36008",
+      "dataFieldName": "hvbatterytemperature.max_temperature",
+      "value": "14.0"
+    },
+    {
+      "key": "b3b04f31-b10e-38aa-b8ad-c0da7c06caea",
+      "dataFieldName": "settings.target_soc",
+      "value": "100"
+    },
+    {
+      "key": "6afb2dbc-69f7-3e32-9474-a28023bd1341",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:56:51.531Z"
+    },
+    {
+      "key": "c8cb205f-01c6-3c81-bda1-059b99ae6515",
+      "dataFieldName": "battery_state_report.charge_power",
+      "value": "0.0"
+    },
+    {
+      "key": "d2ee04a0-451e-3c0e-b4d4-d40746df78b6",
+      "dataFieldName": "message_id",
+      "value": "RPT_0"
+    },
+    {
+      "key": "6b77a5fe-76f3-362c-9b6c-1a9f114f8ce8",
+      "dataFieldName": "outdoor_temperature.outdoor_temperature",
+      "value": "12.0"
+    },
+    {
+      "key": "b9c90aa6-9495-362c-99c2-1963f8bcfe7b",
+      "dataFieldName": "estimatedcruisingrangeprimary.value",
+      "value": "222"
+    },
+    {
+      "key": "0ce1e76a-28c5-366c-b6c8-721399aa5a82",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock",
+      "value": "true"
+    },
+    {
+      "key": "45fd0a36-7dcd-3ca1-aaa5-3670eab45fd8",
+      "dataFieldName": "outdoor_temperature.is_set",
+      "value": "true"
+    },
+    {
+      "key": "cdd68160-2c48-3181-af84-79d0a4109d32",
+      "dataFieldName": "charge_mode_selection_options.timer_charging_climatization",
+      "value": "false"
+    },
+    {
+      "key": "bd917b58-82bd-3c34-a006-747ca5aec03d",
+      "dataFieldName": "locked",
+      "value": "true"
+    },
+    {
+      "key": "dc4a4716-2205-352f-802f-8d7d59705c5b",
+      "dataFieldName": "max_temperature",
+      "value": "13.0"
+    },
+    {
+      "key": "2d7b0796-dc72-343d-b69f-4789bc0fcff2",
+      "dataFieldName": "settings.auto_unlock_ac",
+      "value": "AUTO_UNLOCK_AC_OFF"
+    },
+    {
+      "key": "607783dd-f37e-3890-8b6e-34b4798a1b14",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:13Z"
+    },
+    {
+      "key": "fce3b0f3-6206-3d8c-bf1c-905b5a2e1fb0",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:11Z"
+    },
+    {
+      "key": "49483a41-6452-3438-ac80-2087775c4fe5",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:11Z"
+    },
+    {
+      "key": "75184561-67be-36ed-a951-d2b398cc256f",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:19:40Z"
+    },
+    {
+      "key": "6f7f6a6d-b459-3930-bec5-7ac450dab69d",
+      "dataFieldName": "remaining_time_finished.remaining_time_finished_unit",
+      "value": "TIME_UNIT_MINUTES"
+    },
+    {
+      "key": "2b33b7f0-738f-328d-b6c8-bee45e803a47",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:57:00Z"
+    },
+    {
+      "key": "a08cca2b-ed42-37bc-b160-d015ce205d3d",
+      "dataFieldName": "charging_state_report.current_charge_state",
+      "value": "CHARGE_STATE_NOT_READY_FOR_CHARGING"
+    },
+    {
+      "key": "493476b5-3aea-30b7-a937-256d862adf25",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:40:05.849Z"
+    },
+    {
+      "key": "b6ea5ae8-53ff-386d-8415-1baa0602bbb6",
+      "dataFieldName": "outdoor_temperature",
+      "value": "12.0"
+    },
+    {
+      "key": "4db99550-91ab-3cef-94cb-488dd971d26a",
+      "dataFieldName": "enginehood.state",
+      "value": "VALID"
+    },
+    {
+      "key": "2a12f8e6-614f-3899-bbe9-4826d93ec08b",
+      "dataFieldName": "battery_care_mode.bcam_score_threshold",
+      "value": "0.0"
+    },
+    {
+      "key": "1b022ff0-eb13-3595-b7a2-e90ce8e500de",
+      "dataFieldName": "profile_state_report.next_charging_timer_information.target_reachability",
+      "value": "TARGET_REACHABILITY_CALCULATING"
+    },
+    {
+      "key": "d9a7c2d5-43d9-3010-b3da-646581ae8687",
+      "dataFieldName": "calibration_requests.calibration_request_escalation_1",
+      "value": "CALIBRATION_REQUEST_NONE"
+    },
+    {
+      "key": "5ef312ab-3606-3fe3-97ab-476513469eb1",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.zone_rear_left_enabled",
+      "value": "false"
+    },
+    {
+      "key": "5eff7106-6297-352d-a03a-b866c9c05ca1",
+      "dataFieldName": "message_id",
+      "value": "RbcLfpCalibrationStateReport_0"
+    },
+    {
+      "key": "cfa19d5e-036a-3d7f-8f3e-745a1b11cc64",
+      "dataFieldName": "message_id",
+      "value": "RpcStateReport_0"
+    },
+    {
+      "key": "db2263a6-bac6-3da1-870c-04f4c8aa8005",
+      "dataFieldName": "battery_level_HV.battery_level_HV.state",
+      "value": "VALID"
+    },
+    {
+      "key": "7b76a2c8-162c-3438-814b-0768f6cc6649",
+      "dataFieldName": "timestamp",
+      "value": "1796046180929"
+    },
+    {
+      "key": "162c2a75-edf4-3990-b8ed-7c600b3dbc40",
+      "dataFieldName": "battery_level_HV.battery_level_HV.value",
+      "value": "89.0"
+    },
+    {
+      "key": "0ca40e18-0564-3eda-bcc0-7aee9ef44f04",
+      "dataFieldName": "value",
+      "value": "357"
+    },
+    {
+      "key": "9941ce18-6be8-308f-9c19-91a998f3ee9a",
+      "dataFieldName": "hvbatterytemperature.is_set",
+      "value": "true"
+    },
+    {
+      "key": "03ad2fc6-8caa-33b7-9992-9fb288f876c1",
+      "dataFieldName": "profile_state_report.car_captured_time",
+      "value": "2026-11-30T13:40:09.160Z"
+    },
+    {
+      "key": "58097b52-2827-3680-a8c5-7a13c31b0270",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.zone_rear_right_enabled",
+      "value": "false"
+    },
+    {
+      "key": "cde4ae0d-de39-31e8-8a1a-3c2a853416d1",
+      "dataFieldName": "calibration_need_detected",
+      "value": "CALIBRATION_NEED_DETECTED_NONE"
+    },
+    {
+      "key": "b66a49f0-481d-3ca9-a22f-66c4b797bfeb",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:43.763Z"
+    },
+    {
+      "key": "8b6e4245-967b-34c6-b6e9-72833cfbfb83",
+      "dataFieldName": "message_id",
+      "value": "RpcWindowHeatingStateReport_1"
+    },
+    {
+      "key": "c75fddcf-cdb1-3921-9570-3d08017ea277",
+      "dataFieldName": "charge_mode_selection_options.immediate_charging",
+      "value": "true"
+    },
+    {
+      "key": "bfb33d47-84a1-3c69-97bf-a82663ec1b3c",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:39.204Z"
+    },
+    {
+      "key": "30cc36fd-71ca-3c09-9296-e94ebd47bd2b",
+      "dataFieldName": "mileage.value",
+      "value": "72"
+    },
+    {
+      "key": "a4c0271e-945e-34bf-85c7-2589046ca9df",
+      "dataFieldName": "auth_level",
+      "value": "1"
+    },
+    {
+      "key": "c0bb1348-5d0d-3140-9a51-06881db06490",
+      "dataFieldName": "open",
+      "value": "true"
+    },
+    {
+      "key": "53975124-320c-3a72-813a-8564f594850e",
+      "dataFieldName": "settings.charge_mode_selection",
+      "value": "CHARGE_MODE_SELECTION_IMMEDIATECHARGING"
+    },
+    {
+      "key": "d726c45d-3772-39be-80c1-0e82d448aa95",
+      "dataFieldName": "charging_state_report.error_code",
+      "value": "1"
+    },
+    {
+      "key": "a6b9cb56-3538-3b6c-ac3d-338309c857fd",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:41:10.315Z"
+    },
+    {
+      "key": "7a9942b3-4865-3b98-a8f6-b4fd4a67ccf6",
+      "dataFieldName": "climatisation_settings.climatisation_without_hv_power",
+      "value": "true"
+    },
+    {
+      "key": "89049f0f-9481-3c8e-bfd4-16c2935963ae",
+      "dataFieldName": "charge_mode_selection_options.only_own_current",
+      "value": "false"
+    },
+    {
+      "key": "13d34349-0d76-3bd1-8765-fa7a6b307bc0",
+      "dataFieldName": "mileage.is_set",
+      "value": "true"
+    },
+    {
+      "key": "422df9c2-99f2-3186-905e-e55bfd8cf16a",
+      "dataFieldName": "message_id",
+      "value": "RbcErrorReport_1"
+    },
+    {
+      "key": "69d437d3-7baa-38bc-b842-f5baf99ddade",
+      "dataFieldName": "mileage.value",
+      "value": "72"
+    },
+    {
+      "key": "b24b8c24-662b-3540-9bf3-6ea953e5303e",
+      "dataFieldName": "error_code",
+      "value": "#0"
+    },
+    {
+      "key": "86824bea-ed3f-37c0-ad3d-19a601d6adf4",
+      "dataFieldName": "mileage.state",
+      "value": "VALID"
+    },
+    {
+      "key": "bfd88f68-a91a-35f7-8041-e2003d883472",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:46.566Z"
+    },
+    {
+      "key": "0a7ecca3-e96a-3745-9bf8-2bac574dfe9d",
+      "dataFieldName": "error_description",
+      "value": "App_RBC_FailedUnknown"
+    },
+    {
+      "key": "506cb83e-f99f-3af3-bbeb-0429b69a78d9",
+      "dataFieldName": "battery_state_report.soc",
+      "value": "89"
+    },
+    {
+      "key": "efb68454-6835-3ae7-b71c-2c3df0af26c3",
+      "dataFieldName": "calibration_failure",
+      "value": "CALIBRATION_FAILURE_NONE"
+    },
+    {
+      "key": "45df000d-f24c-33a7-a564-c67cbcbb1f23",
+      "dataFieldName": "hvbatterytemperature.min_temperature",
+      "value": "13.0"
+    },
+    {
+      "key": "f2bd2d18-69cb-3e90-bcc7-3f4c1b47cb39",
+      "dataFieldName": "climatisation_settings.duration",
+      "value": "0"
+    },
+    {
+      "key": "ac1108b1-b8cc-3db9-a663-03d387e42223",
+      "dataFieldName": "battery_level_HV.value",
+      "value": "89.0"
+    },
+    {
+      "key": "aaee532f-090f-3848-a8bb-5ee972f7f74e",
+      "dataFieldName": "battery_state_report.charge_target_time",
+      "value": "1970-01-01T00:00:00Z"
+    },
+    {
+      "key": "42986641-9117-3669-89eb-430e8c415ca7",
+      "dataFieldName": "car_captured_time",
+      "value": "2026-11-30T13:40:14Z"
+    },
+    {
+      "key": "d3df7f3d-b7cf-3793-bc2b-2fbed2ef859c",
+      "dataFieldName": "battery_care_mode.bcam_score",
+      "value": "0.0"
+    },
+    {
+      "key": "db573286-dc75-37d0-9903-670f9157d33d",
+      "dataFieldName": "climatisation_settings.climatisation_element_settings.zone_front_right_enabled",
+      "value": "true"
+    },
+    {
+      "key": "37fcab93-1d16-329f-b13c-844d244faa04",
+      "dataFieldName": "mileage.unit",
+      "value": "MILES"
+    },
+    {
+      "key": "554be87f-539f-3f6c-9622-bcbbd5a55cb7",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:39:43.633Z"
+    },
+    {
+      "key": "0a13125b-5c5b-36e8-8d30-e69ea5e51f8d",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:40:11.349Z"
+    },
+    {
+      "key": "e7a241de-ed81-3df4-b28c-92032d21c4dd",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T12:17:36.749Z"
+    },
+    {
+      "key": "8d508462-17e7-3027-8980-cbbbc86d9496",
+      "dataFieldName": "unit",
+      "value": "MILES"
+    },
+    {
+      "key": "f95799d0-bb95-3a0b-bce3-f3593e94afb6",
+      "dataFieldName": "climatisation_state",
+      "value": "CLIMATISATION_STATE_OFF"
+    },
+    {
+      "key": "3c217477-7218-34be-b791-86df4a41f4c8",
+      "dataFieldName": "in_cabin_temperature.measurement_state",
+      "value": "MEASUREMENT_STATE_VALID"
+    },
+    {
+      "key": "a270f8d2-266d-378b-b7e7-b41d77f1dcc7",
+      "dataFieldName": "estimatedcruisingrangeprimary.unit",
+      "value": "MILES"
+    },
+    {
+      "key": "1c968dcd-9c85-3554-83b0-5ddeddf6cb02",
+      "dataFieldName": "calibration_requests.calibration_request_escalation_2",
+      "value": "CALIBRATION_REQUEST_NONE"
+    },
+    {
+      "key": "a04d086d-70bb-30c2-8361-68da66b4fd97",
+      "dataFieldName": "mileage.state",
+      "value": "VALID"
+    },
+    {
+      "key": "6ec5e368-f0a9-3688-9a70-cf943ee04f01",
+      "dataFieldName": "message_id",
+      "value": "RpcTemperatureReport_3"
+    },
+    {
+      "key": "1f44781f-0021-3d0c-b38f-6eaac5db3eee",
+      "dataFieldName": "state",
+      "value": "VALID"
+    },
+    {
+      "key": "31c34f58-019d-3681-b447-c1adeacfb009",
+      "dataFieldName": "calibration_requests.calibration_request_initial",
+      "value": "CALIBRATION_REQUEST_NONE"
+    },
+    {
+      "key": "ff301275-23b7-33c2-85e3-eb7657a4a5f0",
+      "dataFieldName": "message_id",
+      "value": "RpcSettingsReport_2"
+    },
+    {
+      "key": "84e9229e-ecb1-35df-86b7-ca8d4ea1559e",
+      "dataFieldName": "estimatedcruisingrangeprimary.is_set",
+      "value": "true"
+    },
+    {
+      "key": "374014c4-2fd5-3d73-ac75-7c949e726f00",
+      "dataFieldName": "min_temperature",
+      "value": "13.0"
+    },
+    {
+      "key": "a894455d-2917-33cf-a9bd-d05846a14cfe",
+      "dataFieldName": "window_heating_state",
+      "value": "WINDOW_HEATING_STATE_OFF"
+    },
+    {
+      "key": "0718582b-7259-3c9a-818a-ea848a7365a8",
+      "dataFieldName": "state",
+      "value": "VALID"
+    },
+    {
+      "key": "d58a20aa-3e62-38b7-b77c-9db367b4ee36",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:48:28.065Z"
+    },
+    {
+      "key": "5aafef2b-f697-3e21-b8b3-012808011c6f",
+      "dataFieldName": "data",
+      "value": "oRiCARGFAty1mw8yMDI2MTEzMDEzNDI0OVqeDzIwMjYxMTMwMTMzMjQ5WpwBAA=="
+    },
+    {
+      "key": "9185af4f-0ef9-3e85-a533-340303acb264",
+      "dataFieldName": "battery_care_mode.charge_bcam_threshold",
+      "value": "80"
+    },
+    {
+      "key": "ccb6b60c-3984-319f-9c51-60aa33578035",
+      "dataFieldName": "calibration_request_method",
+      "value": "CALIBRATION_REQ_METHOD_NONE"
+    },
+    {
+      "key": "5c291f94-f7fb-35ce-89dd-90dd7ee31b1a",
+      "dataFieldName": "charge_mode_selection_options.timer_charging",
+      "value": "false"
+    },
+    {
+      "key": "c83bab6f-02df-36c1-8c59-af4ae2e3a808",
+      "dataFieldName": "enginehood.is_set",
+      "value": "true"
+    },
+    {
+      "key": "1763a4fe-d8a6-3b8c-b095-70081f3e61c7",
+      "dataFieldName": "charge_mode_selection_options.immediate_discharging",
+      "value": "false"
+    },
+    {
+      "key": "85fbdac0-35e4-374e-b89f-a2520215a355",
+      "dataFieldName": "state",
+      "value": "VALID"
+    },
+    {
+      "key": "639f00ab-3d10-3918-b318-e2de7484358c",
+      "dataFieldName": "error_number",
+      "value": "1"
+    },
+    {
+      "key": "9d78eef2-c500-345c-ac9e-bed85fbc5a22",
+      "dataFieldName": "timestamp",
+      "value": "2026-11-30T13:47:01.816Z"
+    },
+    {
+      "key": "45410f9e-b068-3dc7-9afb-238a2ef7454e",
+      "dataFieldName": "charging_state_report.charge_mode",
+      "value": "CHARGE_MODE_IMMEDIATELY_PROFILE"
+    },
+    {
+      "key": "bafabdff-671e-331f-825d-d193cd397c5d",
+      "dataFieldName": "mileage.unit",
+      "value": "MILES"
+    },
+    {
+      "key": "a8b48aad-8cd4-3534-b64d-6c8abd600972",
+      "dataFieldName": "charging_state_report.charging_scenario",
+      "value": "CHARGING_SCENARIO_OFF"
+    }
+  ]
+}

@@ -2310,20 +2310,64 @@ def test_range_by_key_when_no_named_field(connector):
     assert drive.range.unit == Length.KM
 
 
-def test_range_by_key_honours_companion_unit(connector):
-    """The bare range has a companion 'unit' datapoint, also key-identified."""
+def test_range_by_key_stays_km_despite_companion_unit(connector):
+    """The bare range is in km even when its companion 'unit' says MILES: that
+    unit is the car's display unit (issue #70, a UK Raval sending 357 with unit
+    MILES next to estimatedcruisingrangeprimary 222 MILES)."""
     garage = connector.car_connectivity.garage
     garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
 
     ds = Dataset.from_json({"vin": VIN, "Data": [
         {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
          "value": "80"},
-        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "240"},
+        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "357"},
         {"key": KEY_PRIMARY_RANGE_UNIT, "dataFieldName": "unit", "value": "MILES"},
     ]})
     connector._map_dataset(VIN, ds)  # pylint: disable=protected-access
 
-    assert garage.get_vehicle(VIN).get_electric_drive().range.unit == Length.MI
+    vehicle = garage.get_vehicle(VIN)
+    assert vehicle.get_electric_drive().range.value == 357
+    assert vehicle.get_electric_drive().range.unit == Length.KM
+    assert vehicle.drives.total_range.unit == Length.KM
+
+
+def test_named_primary_range_wins_over_key_with_its_unit(connector):
+    """estimatedcruisingrangeprimary.value comes with a matching .unit, so it is
+    preferred over the bare key-identified value (issue #70)."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+
+    ds = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
+         "value": "80"},
+        {"key": KEY_PRIMARY_RANGE, "dataFieldName": "value", "value": "357"},
+        {"key": "r1", "dataFieldName": "estimatedcruisingrangeprimary.value", "value": "222"},
+        {"key": "r2", "dataFieldName": "estimatedcruisingrangeprimary.unit", "value": "MILES"},
+    ]})
+    connector._map_dataset(VIN, ds)  # pylint: disable=protected-access
+
+    vehicle = garage.get_vehicle(VIN)
+    assert vehicle.get_electric_drive().range.value == 222
+    assert vehicle.get_electric_drive().range.unit == Length.MI
+    assert vehicle.drives.total_range.value == 222
+    assert vehicle.drives.total_range.unit == Length.MI
+
+
+def test_named_primary_range_ignored_on_phev(connector):
+    """estimatedcruisingrangeprimary is the *primary* range like the bare key:
+    the combustion one on a hybrid, never pushed onto its electric drive."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+
+    connector._map_dataset(VIN, Dataset.from_json({"vin": VIN, "Data": [  # pylint: disable=protected-access
+        {"key": "ae0294b4-1286-3e98-a818-1485b8d88430", "dataFieldName": "state_of_charge",
+         "value": "80"},
+        {"key": "f1000000-0000-0000-0000-000000000001",
+         "dataFieldName": "fuel_level_current_level", "value": "33"},
+        {"key": "r1", "dataFieldName": "estimatedcruisingrangeprimary.value", "value": "500"},
+    ]}))
+
+    assert garage.get_vehicle(VIN).get_electric_drive().range.value is None
 
 
 def test_named_range_field_wins_over_key(connector):
@@ -3132,6 +3176,11 @@ def test_leon_ehybrid_climatisation_state_and_12v_voltage(connector):
     ("ventilation", Climatization.ClimatizationState.VENTILATION),
     ("invalid", Climatization.ClimatizationState.INVALID),
     ("somethingNew", Climatization.ClimatizationState.UNKNOWN),
+    # MEB enum labels (Cupra Raval, issue #70).
+    ("CLIMATISATION_STATE_OFF", Climatization.ClimatizationState.OFF),
+    ("CLIMATISATION_STATE_HEATING", Climatization.ClimatizationState.HEATING),
+    ("CLIMATISATION_STATE_HEATING_AUXILIARY", Climatization.ClimatizationState.HEATING),
+    ("CLIMATISATION_STATE_SOMETHING_NEW", Climatization.ClimatizationState.UNKNOWN),
 ])
 def test_flat_climatisation_state_values(connector, raw, expected):
     garage = connector.car_connectivity.garage
@@ -3155,3 +3204,84 @@ def test_12v_voltage_absent_creates_no_attribute(connector):
     garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
     connector._map_dataset(VIN, _flat_ev_dataset())  # pylint: disable=protected-access
     assert not hasattr(garage.get_vehicle(VIN), 'battery_12v_voltage')
+
+
+# --- Cupra Raval (issue #70) --------------------------------------------------
+
+RAVAL_SAMPLE = os.path.join(os.path.dirname(__file__), "raval_sample_dataset.json")
+
+
+def _load_raval() -> Dataset:
+    with open(RAVAL_SAMPLE, "r", encoding="utf-8") as fh:
+        return Dataset.from_json(json.load(fh))
+
+
+def test_raval_export_premise():
+    """Premise of issue #70, locked against future edits of the fixture: the
+    bare range is the km twin of the named primary range in miles, and both
+    unit fields say MILES."""
+    ds = _load_raval()
+    assert ds.value_by_key(KEY_PRIMARY_RANGE) == 357
+    assert ds.value_by_key(KEY_PRIMARY_RANGE_UNIT) == "MILES"
+    assert ds.value_of("estimatedcruisingrangeprimary.value") == 222
+    assert ds.value_of("estimatedcruisingrangeprimary.unit") == "MILES"
+    assert 357 / 1.609344 == pytest.approx(222, abs=0.5)
+
+
+def test_raval_maps_end_to_end(connector):
+    """End-to-end on the redacted UK Cupra Raval export from issue #70."""
+    garage = connector.car_connectivity.garage
+    vin = _load_raval().vin
+    garage.add_vehicle(vin, VWEudaVehicle(vin=vin, garage=garage, managing_connector=connector))
+
+    connector._map_dataset(vin, _load_raval())  # pylint: disable=protected-access
+
+    v = garage.get_vehicle(vin)
+    assert isinstance(v, VWEudaElectricVehicle)
+    assert v.odometer.value == 72
+    assert v.odometer.unit == Length.MI
+    drive = v.get_electric_drive()
+    assert drive.level.value == 89
+    # Range: the named miles value, not the km bare value relabelled as miles.
+    assert drive.range.value == 222
+    assert drive.range.unit == Length.MI
+    assert v.drives.total_range.value == 222
+    assert v.drives.total_range.unit == Length.MI
+    # The bare min/max leaves win over the hvbatterytemperature.* copies.
+    assert drive.battery.temperature_min.value == 13.0
+    assert drive.battery.temperature_max.value == 13.0
+    # outdoor_temperature is already in degC.
+    assert v.outside_temperature.value == 12.0
+    assert v.climatization.state.value == Climatization.ClimatizationState.OFF
+    assert v.charging.state.value == Charging.ChargingState.OFF
+    assert v.charging.settings.target_level.value == 100
+    assert v.doors.lock_state.value == Doors.LockState.LOCKED
+
+
+def test_hv_battery_temperatures_fallback(connector):
+    """hvbatterytemperature.* back the battery temperatures when the bare
+    min/max leaves are absent."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(  # pylint: disable=protected-access
+        ("hvbatterytemperature.min_temperature", "13.0"),
+        ("hvbatterytemperature.max_temperature", "14.0")))
+    battery = garage.get_vehicle(VIN).get_electric_drive().battery
+    assert battery.temperature_min.value == 13.0
+    assert battery.temperature_max.value == 14.0
+
+
+@pytest.mark.parametrize("field", ["outdoor_temperature", "outdoor_temperature.outdoor_temperature"])
+def test_outdoor_temperature_in_celsius(connector, field):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset((field, "26.5")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).outside_temperature.value == 26.5
+
+
+def test_outside_temperature_decikelvin_wins_over_outdoor(connector):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(  # pylint: disable=protected-access
+        ("outside_temperature", "2956"), ("outdoor_temperature", "99.0")))
+    assert garage.get_vehicle(VIN).outside_temperature.value == pytest.approx(22.5)
