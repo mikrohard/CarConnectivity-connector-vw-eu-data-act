@@ -3256,6 +3256,14 @@ def test_raval_maps_end_to_end(connector):
     assert v.charging.state.value == Charging.ChargingState.OFF
     assert v.charging.settings.target_level.value == 100
     assert v.doors.lock_state.value == Doors.LockState.LOCKED
+    # Climatisation settings, cabin temperature and battery-care limit.
+    assert v.climatization.settings.climatization_at_unlock.value is True
+    assert v.climatization.settings.climatization_without_external_power.value is True
+    assert v.inside_temperature.value == 16.0
+    assert v.inside_temperature.tags == {'connector_custom'}
+    assert v.charging.settings.battery_care_target_level.value == 80
+    # The encoding of target_temperature (110) is unknown: left unset.
+    assert v.climatization.settings.target_temperature.value is None
 
 
 def test_hv_battery_temperatures_fallback(connector):
@@ -3285,3 +3293,82 @@ def test_outside_temperature_decikelvin_wins_over_outdoor(connector):
     connector._map_dataset(VIN, _flat_ev_dataset(  # pylint: disable=protected-access
         ("outside_temperature", "2956"), ("outdoor_temperature", "99.0")))
     assert garage.get_vehicle(VIN).outside_temperature.value == pytest.approx(22.5)
+
+
+def test_flat_climatisation_at_unlock(connector):
+    """SEAT Leon: the flat setting_climatisation_at_unlock backs the same setting."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(("setting_climatisation_at_unlock", "false")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).climatization.settings.climatization_at_unlock.value is False
+
+
+@pytest.mark.parametrize("state, expected", [
+    (None, 21.5),
+    ("MEASUREMENT_STATE_VALID", 21.5),
+    ("MEASUREMENT_STATE_INVALID", None),
+])
+def test_inside_temperature_respects_measurement_state(connector, state, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    fields = [("in_cabin_temperature.temperature", "21.5")]
+    if state is not None:
+        fields.append(("in_cabin_temperature.measurement_state", state))
+    connector._map_dataset(VIN, _flat_ev_dataset(*fields))  # pylint: disable=protected-access
+    attr = getattr(garage.get_vehicle(VIN), 'inside_temperature', None)
+    assert (attr.value if attr is not None else None) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [("80", 80), ("0", None), ("150", None)])
+def test_battery_care_target_level(connector, raw, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaElectricVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _flat_ev_dataset(("battery_care_mode.charge_bcam_threshold", raw)))  # pylint: disable=protected-access
+    attr = getattr(garage.get_vehicle(VIN).charging.settings, 'battery_care_target_level', None)
+    assert (attr.value if attr is not None else None) == expected
+
+
+def _lock_dataset(lock_state, lock_ts, doors, door_ts):
+    """Flat lock_state plus the four side-door lock codes (2 locked, 3 unlocked)."""
+    data = [{"key": "lk", "dataFieldName": "lock_state", "value": lock_state, "timestampUtc": lock_ts}]
+    for i, (door_id, code) in enumerate(zip(('front_left', 'front_right', 'rear_left', 'rear_right'), doors)):
+        entry = {"key": f"d{i}", "dataFieldName": _DOOR_LOCK_FIELDS[door_id], "value": code}
+        if door_ts is not None:
+            entry["timestampUtc"] = door_ts
+        data.append(entry)
+    return Dataset.from_json({"vin": VIN, "Data": data})
+
+
+_DOOR_LOCK_FIELDS = {
+    'front_left': 'locked_state_front_left_door',
+    'front_right': 'locked_state_front_right_door',
+    'rear_left': 'locked_state__rear_left_door',
+    'rear_right': 'locked_state_rear_right_door',
+}
+
+
+@pytest.mark.parametrize("lock_state, lock_ts, doors, door_ts, expected", [
+    # SEAT Leon, 2026-11-30: lock_state unlocked at 17:39, every door locked at 17:42.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("2", "2", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.LOCKED),
+    # One fresher unlocked door is enough to read unlocked.
+    ("locked", "2026-11-30T17:39:27.000Z", ("2", "3", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+    # Older door readings never override lock_state.
+    ("unlocked", "2026-11-30T17:42:44.000Z", ("2", "2", "2", "2"), "2026-11-30T17:39:27.000Z",
+     Doors.LockState.UNLOCKED),
+    # Same timestamp: lock_state keeps the say.
+    ("unlocked", "2026-11-30T17:42:44.000Z", ("2", "2", "2", "2"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+    # Doors without a timestamp cannot be compared: lock_state wins.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("2", "2", "2", "2"), None,
+     Doors.LockState.UNLOCKED),
+    # Invalid door codes (1) carry nothing.
+    ("unlocked", "2026-11-30T17:39:27.000Z", ("1", "1", "1", "1"), "2026-11-30T17:42:44.000Z",
+     Doors.LockState.UNLOCKED),
+])
+def test_overall_lock_follows_fresher_doors(connector, lock_state, lock_ts, doors, door_ts, expected):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector._map_dataset(VIN, _lock_dataset(lock_state, lock_ts, doors, door_ts))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).doors.lock_state.value == expected

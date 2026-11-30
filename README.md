@@ -165,7 +165,8 @@ treats it as "no value".
 | `mileage.value` / `mileage` | `vehicle.odometer` | unit from `mileage.unit` |
 | `outside_temperature` / `outdoor_temperature` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C and only used when the former is absent |
 | `boardnetBatteryVoltageIndication` | `vehicle.battery_12v_voltage` | 12 V battery voltage in volts (no unit attached: the core has none for voltage); connector attribute (tag `connector_custom`), not in the core model |
-| `locked` / `lock_state` | `vehicle.doors.lock_state` | |
+| `locked` / `lock_state` | `vehicle.doors.lock_state` | when every side door reporting a `locked_state_*` is newer than `lock_state`, the doors decide (locked if all are locked) |
+| `in_cabin_temperature.temperature` | `vehicle.inside_temperature` (°C) | skipped unless `in_cabin_temperature.measurement_state` is valid or absent; connector attribute (tag `connector_custom`), not in the core model |
 | `open_state_*` (per door) | `vehicle.doors[*].open_state` | front/rear L/R, bonnet, tailgate |
 | `locked_state_*` (per door) | `vehicle.doors[*].lock_state` | |
 | `position_*_window_lifter` (fallback `state_*_window_lifter`) | `vehicle.windows[*].open_state` | opening % → closed / ajar / open; incl. sunroof |
@@ -183,6 +184,8 @@ treats it as "no value".
 | `maintenance_interval__time_until_oil_change` | `maintenance.oil_service_due_at` | |
 | `maintenance_interval_distance_until_*` | `maintenance.*_due_after` (km) | |
 | `remaining_climatisation_time` | `climatization.estimated_date_reached` | minutes (flat). The dotted `remaining_climate_time` is left unmapped: the data dictionary defines it as how long the AC runs once started, not a countdown |
+| `climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock` / `setting_climatisation_at_unlock` | `climatization.settings.climatization_at_unlock` | read-only |
+| `climatisation_settings.climatisation_without_hv_power` | `climatization.settings.climatization_without_external_power` | read-only. `climatisation_settings.target_temperature` stays unmapped: its encoding is unknown (a Cupra Raval sends `110`) |
 | `climatisation_state` | `climatization.state` | `off`, `heating` (also `heatingAuxiliary`), `cooling`, `ventilation`, `invalid`, flat or as MEB enum labels (`CLIMATISATION_STATE_OFF`); any other value reads as unknown |
 
 ### Electric drive (`secondary` on PHEV, `primary` on EV)
@@ -222,6 +225,7 @@ reading is missing.
 | `settings.target_soc` | `charging.settings.target_level` (%) | |
 | `settings.auto_unlock_ac` | `charging.settings.auto_unlock` | on for `PERMANENT` and `ONCE`, off for `OFF` |
 | `setting.bcam_activation` | `charging.settings.battery_care_mode` | connector attribute (tag `connector_custom`), not in the core model |
+| `battery_care_mode.charge_bcam_threshold` | `charging.settings.battery_care_target_level` (%) | charge limit while battery care is on; connector attribute (tag `connector_custom`), not in the core model |
 | `plug_state` | `charging.connector.connection_state` | |
 | `charging_plug1_connectionstate` / `charging_plug2_connectionstate` | `charging.connector.connection_state` | when `plug_state` is absent; connected if either plug is |
 | `charging_plug1_lock_state` / `charging_plug2_lock_state` | `charging.connector.lock_state` | connected plug first; `invalid` ignored |

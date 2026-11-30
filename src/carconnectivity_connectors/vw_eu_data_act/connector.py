@@ -25,7 +25,7 @@ from carconnectivity.errors import AuthenticationError, RetrievalError, TooManyR
 from carconnectivity.util import config_remove_credentials
 from carconnectivity.units import Energy, EnergyConsumption, FuelConsumption, Length, Power, Speed, Temperature
 from carconnectivity.attributes import (BooleanAttribute, DateAttribute, DurationAttribute, EnergyAttribute, EnumAttribute,
-                                         FloatAttribute)
+                                         FloatAttribute, LevelAttribute, TemperatureAttribute)
 from carconnectivity.climatization import Climatization
 from carconnectivity.vehicle import GenericVehicle, ElectricVehicle, CombustionVehicle
 from carconnectivity.drive import CombustionDrive, DieselDrive, ElectricDrive, GenericDrive
@@ -257,6 +257,14 @@ KNOWN_MAPPED_FIELDS: set[str] = {
     # deci-Kelvin outside_temperature.
     'outdoor_temperature',
     'outdoor_temperature.outdoor_temperature',
+    # Climatisation settings, in-cabin temperature and the battery-care charge
+    # limit (mapped in _map_dataset / _map_electric).
+    'climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock',
+    'climatisation_settings.climatisation_without_hv_power',
+    'setting_climatisation_at_unlock',
+    'in_cabin_temperature.temperature',
+    'in_cabin_temperature.measurement_state',
+    'battery_care_mode.charge_bcam_threshold',
     'battery_state_report.charge_power',
     'battery_state_report.charge_rate',
     'battery_state_report.charge_rate_unit',
@@ -454,6 +462,32 @@ def _lock_code(value) -> "Optional[str]":
     if value == 3:
         return 'unlocked'
     return None
+
+
+_OVERALL_LOCK = {'locked': Doors.LockState.LOCKED, 'unlocked': Doors.LockState.UNLOCKED}
+
+
+def _side_doors_lock(dataset) -> "Tuple[Optional[Doors.LockState], Optional[datetime]]":
+    """Overall lock state derived from the four side doors, with the oldest of their timestamps.
+
+    Locked when every side door reporting a valid lock code is locked, unlocked
+    as soon as one is not. ``(None, None)`` when no side door reports a valid
+    code or one of them carries no timestamp (freshness cannot be compared).
+    """
+    codes, stamps = [], []
+    for door_id in ('front_left', 'front_right', 'rear_left', 'rear_right'):
+        dp = dataset.by_field(_DOOR_FIELDS[door_id][1])
+        code = _lock_code(dp.value) if dp is not None else None
+        if code is None:
+            continue
+        if dp.timestamp is None:
+            return None, None
+        codes.append(code)
+        stamps.append(dp.timestamp)
+    if not codes:
+        return None, None
+    state = Doors.LockState.UNLOCKED if 'unlocked' in codes else Doors.LockState.LOCKED
+    return state, min(stamps)
 
 
 class VWEudaChargeMode(Enum):
@@ -1267,6 +1301,35 @@ class Connector(BaseConnector):
                 state = Climatization.ClimatizationState.UNKNOWN
             _stamp(vehicle.climatization.state, value=state, measured=captured_at)
 
+        # Climatisation settings, read-only. MEB cars (Cupra Raval, issue #70)
+        # send a climatisation_settings block that mirrors WeConnect's
+        # climatisationSettings field for field (target temperature, zones,
+        # climatisationWithoutExternalPower, climatizationAtUnlock), hence
+        # climatisation_without_hv_power -> climatization_without_external_power.
+        # Flat cars (SEAT Leon) send setting_climatisation_at_unlock. The target
+        # temperature stays unmapped: the Raval sends 110 and its encoding is
+        # unknown.
+        settings = vehicle.climatization.settings
+        at_unlock = dataset.value_of(
+            'climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock')
+        if not isinstance(at_unlock, bool):
+            at_unlock = dataset.value_of('setting_climatisation_at_unlock')
+        if isinstance(at_unlock, bool):
+            _stamp(settings.climatization_at_unlock, at_unlock, measured=captured_at)
+        without_power = dataset.value_of('climatisation_settings.climatisation_without_hv_power')
+        if isinstance(without_power, bool):
+            _stamp(settings.climatization_without_external_power, without_power, measured=captured_at)
+
+        # In-cabin temperature in degC (Cupra Raval, issue #70). No core model,
+        # so a connector attribute next to outside_temperature. Skipped when the
+        # companion measurement_state says the reading is not valid.
+        cabin = dataset.value_of('in_cabin_temperature.temperature')
+        cabin_state = dataset.value_of('in_cabin_temperature.measurement_state')
+        if _numeric(cabin) and cabin_state in (None, 'MEASUREMENT_STATE_VALID'):
+            _stamp(_custom_attribute(vehicle, 'inside_temperature', TemperatureAttribute,
+                                     unit=Temperature.C, precision=0.1),
+                   float(cabin), measured=captured_at, unit=Temperature.C)
+
         # 12 V (boardnet) battery voltage in volts, "current boardnet battery
         # voltage (V)" in the data dictionary (issue #59). No core model and no
         # voltage unit in the core, so a unitless connector attribute.
@@ -1486,6 +1549,14 @@ class Connector(BaseConnector):
             _stamp(_custom_attribute(vehicle.charging.settings, 'battery_care_mode', BooleanAttribute),
                    battery_care, measured=captured_at)
 
+        # Charge limit applied while battery care is on (%, 80 on the Born and
+        # the Raval). Connector attribute next to battery_care_mode.
+        care_level = dataset.value_of('battery_care_mode.charge_bcam_threshold')
+        if _numeric(care_level) and 0 < care_level <= 100:
+            _stamp(_custom_attribute(vehicle.charging.settings, 'battery_care_target_level', LevelAttribute,
+                                     minimum=0, maximum=100, precision=1),
+                   care_level, measured=captured_at)
+
         # --- Flat-format charging fields (eGolf / PHEV) ----------------------
         # Mirror the dotted battery_state_report.* / charging_state_report.* fields
         # above but use simple lower-case string enums; map them when the dotted
@@ -1566,14 +1637,19 @@ class Connector(BaseConnector):
     def _map_status(self, vehicle: "VWEudaVehicle", dataset: Dataset,
                     captured_at: "Optional[datetime]") -> None:
         """Map per-door / per-window open+lock state and lights onto CarConnectivity."""
-        # Overall central lock (flat string field).
-        lock = dataset.value_of('lock_state')
-        if isinstance(lock, str):
-            text = lock.strip().lower()
-            if text == 'locked':
-                _stamp(vehicle.doors.lock_state, Doors.LockState.LOCKED, measured=captured_at)
-            elif text == 'unlocked':
-                _stamp(vehicle.doors.lock_state, Doors.LockState.UNLOCKED, measured=captured_at)
+        # Overall central lock (flat string field). The per-door lock fields can
+        # be fresher: a SEAT Leon sent lock_state 'unlocked' at 17:39:27 and all
+        # four side doors locked at 17:42:44. When every side door reporting a
+        # lock state is newer than lock_state, the doors decide.
+        lock_dp = dataset.by_field('lock_state')
+        if lock_dp is not None and isinstance(lock_dp.value, str):
+            overall = _OVERALL_LOCK.get(lock_dp.value.strip().lower())
+            if overall is not None:
+                from_doors, oldest_door = _side_doors_lock(dataset)
+                if from_doors is not None and lock_dp.timestamp is not None \
+                        and oldest_door > lock_dp.timestamp:
+                    overall = from_doors
+                _stamp(vehicle.doors.lock_state, overall, measured=captured_at)
 
         # Per-door open + lock state.
         for door_id, (open_f, lock_f) in _DOOR_FIELDS.items():
