@@ -113,7 +113,15 @@ def _accept_language(country: str, language: str) -> str:
 
 
 class ApiError(Exception):
-    """Generic API failure."""
+    """Generic API failure.
+
+    ``status_code`` is the HTTP status when the portal answered with an error
+    status, ``None`` for anything else (network error, invalid payload, ...).
+    """
+
+    def __init__(self, message: str = "", status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class PortalMovedError(ApiError):
@@ -158,7 +166,7 @@ def _raise_for_status(response: requests.Response, context: str) -> None:
         LOG.debug("%s -> HTTP 429, Retry-After=%r", context, response.headers.get("Retry-After"))
         raise TooManyRequestsError(f"{context} -> HTTP 429", retry_after=_retry_after_seconds(response))
     if response.status_code >= 400:
-        raise ApiError(f"{context} -> HTTP {response.status_code}")
+        raise ApiError(f"{context} -> HTTP {response.status_code}", status_code=response.status_code)
 
 
 def _raise_for_unavailable_login(response: requests.Response, step: str) -> None:

@@ -52,6 +52,10 @@ Once datasets are being generated, continue with the installation below.
 > The connector polls at most every 15 minutes because that is how often the portal publishes new
 > data — a shorter interval cannot produce fresher values.
 
+If the connector starts before the first file exists, it logs `No dataset yet for vehicle ...` and
+checks again at the configured interval. With several vehicles on the account, a vehicle whose
+update fails is logged and retried on the next cycle while the others keep updating.
+
 ## Installation
 
 ```bash
@@ -88,7 +92,7 @@ Add a connector of type `vw_eu_data_act` to your `carconnectivity.json`:
 |---|---|---|
 | `username` / `password` | — | VW ID credentials. May instead be provided in `.netrc` under machine `vw_eu_data_act`. |
 | `netrc` | `~/.netrc` | Path to a netrc file (used when `username`/`password` are omitted). |
-| `interval` | `900` | Base poll interval (seconds, min 60). The connector auto-schedules ~15 min after the newest dataset and retries every minute while a delivery is overdue; with nothing dated to schedule from (empty listing), this interval is the fallback. |
+| `interval` | `900` | Base poll interval (seconds, min 60). The connector auto-schedules ~15 min after the newest dataset and retries every minute while a delivery is overdue; with nothing dated to schedule from (empty listing, no dataset yet), this interval is the fallback. When every vehicle fails, the connector retries after one minute. |
 | `country` / `language` / `brand` | `si` / `sl` / `VOLKSWAGEN_PASSENGER_CARS` | OIDC `state` components. Each brand authenticates with its own OIDC `client_id` — set `brand` to match your car (see below). |
 | `vin` | — | Optional. Restrict to a single VIN; otherwise all consented vehicles are used. |
 | `hide_vins` | `[]` | VINs to exclude. |

@@ -18,7 +18,7 @@ from carconnectivity.charging import Charging
 from carconnectivity.charging_connector import ChargingConnector
 from carconnectivity.climatization import Climatization
 from carconnectivity.doors import Doors
-from carconnectivity.errors import TooManyRequestsError
+from carconnectivity.errors import RetrievalError, TooManyRequestsError
 from carconnectivity.observable import Observable
 from carconnectivity.window_heating import WindowHeatings
 
@@ -3418,3 +3418,167 @@ def test_portal_nickname_wins_over_default_name(monkeypatch):
     # A later listing without the nickname keeps it rather than reverting.
     _fetch(connector, [{"vin": vin}], monkeypatch)
     assert vehicle.name.value == "Raval"
+
+
+# --- per-vehicle update errors (issue #72) -------------------------------------
+
+VIN_B = "WVWZZZE1ZLP010258"
+
+
+def _two_vehicles(connector):
+    garage = connector.car_connectivity.garage
+    for vin in (VIN, VIN_B):
+        garage.add_vehicle(vin, VWEudaVehicle(vin=vin, garage=garage, managing_connector=connector))
+    return garage
+
+
+def _update_outcomes(connector, outcomes):
+    """Stub _update_vehicle: each VIN returns a createdOn or raises its error.
+    Returns the list of VINs the connector tried, in order."""
+    calls = []
+
+    def _update(vin):
+        calls.append(vin)
+        outcome = outcomes[vin]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    connector._update_vehicle = _update  # pylint: disable=protected-access
+    return calls
+
+
+def test_one_vehicle_failure_does_not_starve_the_others(connector, caplog):
+    """Issue #72: an error on the first VIN aborted the whole cycle, so the
+    second one never updated and the loop fell back to 1-minute polling."""
+    _two_vehicles(connector)
+    created = datetime.now(tz=timezone.utc) - timedelta(minutes=1)
+    _update_outcomes(connector, {VIN: ApiError("GET .../list -> HTTP 500", status_code=500), VIN_B: created})
+
+    with caplog.at_level(logging.WARNING, logger="carconnectivity.connectors.vw_eu_data_act"):
+        connector.update_vehicles()
+
+    # Scheduled from the vehicle that updated (~15 min after its dataset), not 1 min.
+    assert connector.interval.value > timedelta(minutes=10)
+    assert f"Update of vehicle {VIN} failed" in caplog.text
+    assert connector._vehicle_crashed is False  # pylint: disable=protected-access
+
+
+def test_every_vehicle_failing_still_raises(connector):
+    """With nothing updated, the error reaches the background loop as before
+    (1-minute retry and error state)."""
+    _two_vehicles(connector)
+    _update_outcomes(connector, {VIN: ApiError("first", status_code=500),
+                                 VIN_B: RetrievalError("second")})
+    with pytest.raises(ApiError, match="first"):
+        connector.update_vehicles()
+
+
+@pytest.mark.parametrize("error", [
+    AuthError("Login failed"),
+    TooManyRequestsError("HTTP 429", retry_after=None),
+    PortalMovedError("https://eu-data-act.example.vwgroup-datahub.com"),
+])
+def test_account_wide_errors_still_propagate(connector, error):
+    """Login, rate limit and portal move are not per-vehicle: their back-offs
+    must apply even when another vehicle would have updated."""
+    _two_vehicles(connector)
+    _update_outcomes(connector, {VIN: error, VIN_B: datetime.now(tz=timezone.utc)})
+    with pytest.raises(type(error)):
+        connector.update_vehicles()
+
+
+def test_unexpected_error_on_one_vehicle_keeps_connector_unhealthy(connector, caplog):
+    """A crash on one car (e.g. a mapping bug on a new data shape) no longer
+    blocks the others, but is logged with its traceback and keeps the connector
+    unhealthy until that car updates again."""
+    _two_vehicles(connector)
+    created = datetime.now(tz=timezone.utc) - timedelta(minutes=1)
+    calls = _update_outcomes(connector, {VIN: TypeError("unexpected shape"), VIN_B: created})
+    waits = []
+
+    class _OneRound:
+        def clear(self):
+            pass
+
+        def is_set(self):
+            return getattr(self, "done", False)
+
+        def wait(self, seconds):
+            waits.append(seconds)
+            self.done = True
+
+    connector.fetch_all = connector.update_vehicles
+    connector._stop_event = _OneRound()  # pylint: disable=protected-access
+    with caplog.at_level(logging.CRITICAL, logger="carconnectivity.connectors.vw_eu_data_act"):
+        connector._background_loop()  # pylint: disable=protected-access
+
+    # The second car was still updated, and the cycle kept the normal cadence.
+    assert calls == [VIN, VIN_B]
+    assert waits[-1] > 600
+    assert f"Unexpected error while updating vehicle {VIN}" in caplog.text
+    assert "TypeError: unexpected shape" in caplog.text
+    assert connector.healthy.value is False
+
+    # Once every vehicle updates again, the connector is healthy again.
+    _update_outcomes(connector, {VIN: created, VIN_B: created})
+    connector._stop_event = _OneRound()  # pylint: disable=protected-access
+    connector._background_loop()  # pylint: disable=protected-access
+    assert connector.healthy.value is True
+
+
+class _ListingErrorClient:
+    """Listing answers the given HTTP status until ``ok`` is set."""
+
+    def __init__(self, status):
+        self.status = status
+        self.ok = False
+
+    def get_metadata(self, vin):
+        return {"Identifier": "ident"}
+
+    def list_datasets(self, vin, identifier):
+        if not self.ok:
+            raise ApiError(f"GET .../list -> HTTP {self.status}", status_code=self.status)
+        return [{"name": f"20260530104136_{vin}.zip", "createdOn": "2026-05-30T10:41:36Z"}]
+
+    def download_dataset(self, vin, identifier, name):
+        return json.load(open(SAMPLE, "r", encoding="utf-8"))
+
+
+def test_listing_404_before_first_dataset_is_no_data_yet(connector, caplog):
+    """A new data request answers 404 on its listing until the first zip
+    exists (issue #72): no error and no 1-minute polling, just the
+    configured interval."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector.client = _ListingErrorClient(404)
+
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        connector.update_vehicles()
+
+    assert f"No dataset yet for vehicle {VIN}" in caplog.text
+    assert connector.interval.value == timedelta(seconds=900)
+
+
+def test_listing_404_after_datasets_were_listed_is_an_error(connector):
+    """Once a listing returned datasets, a 404 may mean a deleted request or a
+    changed API: it stays an error."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    client = _ListingErrorClient(404)
+    client.ok = True
+    connector.client = client
+    connector.update_vehicles()
+    assert garage.get_vehicle(VIN).odometer.value == 116803
+
+    client.ok = False
+    with pytest.raises(ApiError, match="HTTP 404"):
+        connector.update_vehicles()
+
+
+def test_listing_other_errors_before_first_dataset_stay_errors(connector):
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    connector.client = _ListingErrorClient(500)
+    with pytest.raises(ApiError, match="HTTP 500"):
+        connector.update_vehicles()
