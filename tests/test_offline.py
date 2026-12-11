@@ -27,7 +27,10 @@ import requests
 from carconnectivity.units import Energy, Length, Speed
 
 from carconnectivity_connectors.vw_eu_data_act.brands import BRANDS
-from carconnectivity_connectors.vw_eu_data_act.client import ApiError, AuthError, EudaApiClient, PortalMovedError
+from carconnectivity_connectors.vw_eu_data_act.client import (
+    MAX_LOGIN_TRACE, ApiError, AuthError, EudaApiClient, LoginFlowError, PortalMovedError, _redact_path,
+    format_login_trace,
+)
 from carconnectivity_connectors.vw_eu_data_act.connector import (
     Connector, _filename_timestamp, KNOWN_MAPPED_FIELDS,
     _charge_mode, _charge_mode_flat, VWEudaChargeMode,
@@ -689,6 +692,132 @@ def test_background_loop_backs_off_on_login_failures(connector):
     connector._background_loop()  # pylint: disable=protected-access
     assert waits[:8] == [60, 120, 240, 480, 960, 1920, 3600, 3600]
     assert waits[9] == 60
+
+
+class _CountingStop:
+    """Stop event that ends the background loop after ``rounds`` waits."""
+
+    def __init__(self, rounds, waits):
+        self.rounds = rounds
+        self.waits = waits
+
+    def clear(self):
+        pass
+
+    def is_set(self):
+        return self.rounds <= 0
+
+    def set(self):
+        self.rounds = 0
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        self.rounds -= 1
+
+
+def test_background_loop_waits_longer_when_the_login_flow_changed(connector, caplog):
+    """Unrecognised sign-in pages (EU Data Act 2.0.0 "IDK" change) are not the
+    password and only an update fixes them: at least 30 min between attempts,
+    a message saying so, and the anonymized trace logged once per distinct
+    trace, not on every retry."""
+    waits = []
+    trace = [{"step": "sign-in page", "status": 200, "url": "identity.vwgroup.io/new/login",
+              "fields": ["otp"], "markers": {"forms": 1}}]
+
+    def _attempt():
+        err = LoginFlowError("Could not parse the sign-in form (fields found: ['otp'])")
+        err.trace = trace
+        raise err
+    connector.fetch_all = _attempt
+    connector.update_vehicles = _attempt
+    connector._stop_event = _CountingStop(8, waits)  # pylint: disable=protected-access
+    with caplog.at_level(logging.ERROR, logger="carconnectivity.connectors.vw_eu_data_act"):
+        connector._background_loop()  # pylint: disable=protected-access
+
+    assert waits == [1800, 1800, 1800, 1800, 1800, 1920, 3600, 3600]
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("sign-in page was not recognised" in m for m in messages) == 8
+    assert all("probably fine" in m for m in messages if "not recognised" in m)
+    assert sum("Anonymized login trace" in m for m in messages) == 1
+    assert "identity.vwgroup.io/new/login" in next(m for m in messages if "Anonymized login trace" in m)
+
+
+def test_login_failure_while_refreshing_the_identifier_reaches_the_back_off(connector):
+    """A session that expires mid-cycle with a broken login must not be
+    swallowed as "no identifier": every further call would log in again."""
+    calls = []
+
+    class _FakeClient:
+        def get_metadata(self, vin, request_type="partial"):
+            calls.append("metadata")
+            raise LoginFlowError("Login did not complete")
+
+        def list_datasets(self, vin, identifier):
+            calls.append("list")
+            raise LoginFlowError("Login did not complete")
+
+    connector.client = _FakeClient()
+    with pytest.raises(LoginFlowError):
+        connector._update_vehicle(VIN)  # pylint: disable=protected-access
+    connector._identifiers[VIN] = "ident"  # pylint: disable=protected-access
+    with pytest.raises(LoginFlowError):
+        connector._update_vehicle(VIN)  # pylint: disable=protected-access
+    assert calls == ["metadata", "list"]
+
+
+def test_bootstrap_stops_on_a_login_failure(connector):
+    """A failed re-login during the bootstrap is not a broken file: it stops
+    the bootstrap (resumed later, like a rate limit) instead of running one
+    login per remaining file."""
+    garage = connector.car_connectivity.garage
+    garage.add_vehicle(VIN, VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector))
+    names = ["2026053010%02d00_%s.zip" % (minute, VIN) for minute in (0, 15, 30)]
+    downloads = []
+
+    class _FakeClient:
+        def list_datasets(self, vin, identifier):
+            return [{"name": n, "createdOn": "2026-05-30T10:%s:00Z" % n[10:12]} for n in names]
+
+        def download_dataset(self, vin, identifier, name):
+            downloads.append(name)
+            raise AuthError("Login failed - check email and password")
+
+    connector.client = _FakeClient()
+    connector._identifiers[VIN] = "ident"  # pylint: disable=protected-access
+    with pytest.raises(AuthError):
+        connector._update_vehicle(VIN)  # pylint: disable=protected-access
+    assert downloads == [names[0]]
+    assert VIN not in connector._bootstrapped  # pylint: disable=protected-access
+
+
+def test_list_vehicles_stops_on_a_login_failure(monkeypatch):
+    """A failed re-login while fetching nicknames is not a missing nickname:
+    it stops the listing instead of logging in once per vehicle."""
+    client = EudaApiClient(email="u", password="p")
+    client._logged_in = True  # pylint: disable=protected-access
+    relations = []
+    monkeypatch.setattr(client, "_get_json", lambda path, **kw: {"vehicles": [
+        {"vin": "WVWZZZE1ZLP010257"}, {"vin": "WVWZZZE1ZLP010258"}]})
+
+    def _relation(vin):
+        relations.append(vin)
+        raise LoginFlowError("Login did not complete")
+    monkeypatch.setattr(client, "get_relation", _relation)
+    with pytest.raises(LoginFlowError):
+        client.list_vehicles()
+    assert relations == ["WVWZZZE1ZLP010257"]
+
+
+def test_historical_recon_propagates_login_failures(connector):
+    connector.active_config["historical"] = True
+
+    class _FakeClient:
+        def get_metadata(self, vin, request_type="partial"):
+            raise LoginFlowError("Login did not complete")
+
+    connector.client = _FakeClient()
+    with pytest.raises(LoginFlowError):
+        connector._historical_recon(VIN)  # pylint: disable=protected-access
 
 
 def test_charge_type_rate_and_remaining_time_mapped(connector):
@@ -2267,6 +2396,135 @@ def test_login_unknown_sign_in_form_still_reported():
     client._session.post = lambda *a, **k: pytest.fail("POST on an unknown sign-in form")
     with pytest.raises(AuthError, match=r"parse the sign-in form \(fields found: \['otp', 'state'\]\)"):
         client.login()
+
+
+# --- login flow changes (EU Data Act 2.0.0, "Identity Kit" change, 2026-12-14) ---
+
+def test_unrecognised_sign_in_page_is_a_login_flow_change_with_a_trace():
+    """A first sign-in page with no known form is VW changing its login, not
+    the password: LoginFlowError, carrying an anonymized trace (names, never
+    values)."""
+    client = _login_client({IDENTITY + "/oidc/v1/authorize": _FakeResp(
+        AUTH0_LOGIN_URL, text='<form action="/new/login?x=secret"><input name="state" value="s3cr3t-state">'
+                              '<input name="otp"></form>')})
+    client._session.post = lambda *a, **k: pytest.fail("POST on an unknown sign-in form")
+    with pytest.raises(LoginFlowError) as excinfo:
+        client.login()
+    trace = excinfo.value.trace
+    assert trace == client.login_trace
+    assert trace == [{"step": "sign-in page", "status": 200, "url": "identity.vwgroup.io/u/login",
+                      "fields": ["otp", "state"], "action": "/new/login",
+                      "markers": {"forms": 1, "idk_object": False, "template_model": False, "csrf_token": False,
+                                  "auth0": False, "error_code": False, "bytes": len(
+                                      '<form action="/new/login?x=secret"><input name="state" '
+                                      'value="s3cr3t-state"><input name="otp"></form>')}}]
+    assert "s3cr3t" not in format_login_trace(trace) and "secret" not in format_login_trace(trace)
+
+
+def test_full_login_trace_holds_no_values():
+    """The trace of a whole signin-service login names every step and field
+    without any value, cookie or credential."""
+    client = _login_client(routes={
+        IDENTITY + "/oidc/v1/authorize": _FakeResp(IDENTITY + "/signin-service/v1/x/login", text=SIGNIN_HTML),
+        PORTAL + "/services/callbacklogin": _callback_resp(),
+    })
+
+    def _post(url, data=None, **kwargs):
+        if url.endswith("/identifier"):
+            return _FakeResp(IDENTITY + "/signin-service/v1/x/login/authenticate?relayState=r2",
+                             text=AUTHENTICATE_HTML)
+        return _redirect(url, CALLBACK_URL)
+
+    client._session.post = _post
+    client.login()
+
+    steps = [entry["step"] for entry in client.login_trace]
+    assert steps == ["sign-in page", "signin-service identifier step POST",
+                     "signin-service password step POST", "redirect"]
+    assert client.login_trace[1]["fields"] == ["_csrf", "hmac", "relayState"]
+    assert client.login_trace[1]["markers"]["idk_object"] is True
+    assert client.login_trace[1]["model_keys"] == ["hmac", "relayState"]
+    assert client.login_trace[3]["cookies"] == ["access_token"]
+    text = format_login_trace(client.login_trace)
+    for value in ("c1", "r1", "h1", "c2", "r2", "h2", "tok", "code", "state"):
+        assert not re.search(rf"\b{value}\b", text), value
+
+
+def test_login_trace_is_bounded():
+    client = _login_client()
+    for _ in range(MAX_LOGIN_TRACE + 5):
+        client._trace("redirect", _FakeResp(IDENTITY + "/x"))  # pylint: disable=protected-access
+    assert len(client.login_trace) == MAX_LOGIN_TRACE
+
+
+def test_redact_path_drops_user_and_client_ids():
+    assert _redact_path("/signin-service/v1/consent/marketing/1a2b3c4d-5e6f-7a8b-9c0d-112233445566/"
+                        "9b58543e-1c15-4193-91d5-8a14145bebb0@apps_vw-dilab_com/0") == \
+        "/signin-service/v1/consent/marketing/*/*/0"
+    assert _redact_path("/u/login/password") == "/u/login/password"
+
+
+def test_unknown_page_after_the_email_is_a_login_flow_change():
+    """After the email, a page with no form that is not an account creation
+    page and carries no error is a flow the client does not know."""
+    client = _login_client({
+        IDENTITY + "/oidc/v1/authorize": _FakeResp(IDENTITY + "/signin-service/v1/x/login", text=SIGNIN_HTML),
+        IDENTITY + "/signin-service/v2/x/login/passkey": _FakeResp(
+            IDENTITY + "/signin-service/v2/x/login/passkey", text="<div id='app'></div>"),
+    })
+    client._session.post = lambda url, **k: _redirect(url, IDENTITY + "/signin-service/v2/x/login/passkey")
+    with pytest.raises(LoginFlowError, match="recognisable password form") as excinfo:
+        client.login()
+    assert [entry["step"] for entry in excinfo.value.trace] == [
+        "sign-in page", "signin-service identifier step POST", "redirect"]
+
+
+def test_page_error_after_the_email_stays_an_account_problem():
+    """An error the identity page states itself (e.g. a locked account) is
+    about the account: AuthError with that text, not a flow change."""
+    error_html = '<script>window._IDK = { templateModel: {"error": "Account locked"} };</script>'
+    client = _login_client({IDENTITY + "/oidc/v1/authorize": _FakeResp(IDENTITY + "/signin-service/v1/x/login",
+                                                                        text=SIGNIN_HTML)})
+    client._session.post = lambda url, **k: _FakeResp(IDENTITY + "/signin-service/v1/x/login/error",
+                                                      text=error_html)
+    with pytest.raises(AuthError, match="Account locked") as excinfo:
+        client.login()
+    assert not isinstance(excinfo.value, LoginFlowError)
+
+
+def test_credentials_problems_are_not_login_flow_changes():
+    """Wrong password, unknown email and registration pages keep a plain
+    AuthError: the user has something to fix there."""
+    client = _login_client({IDENTITY + "/oidc/v1/authorize": _FakeResp(AUTH0_LOGIN_URL, text=AUTH0_SIGNIN_HTML)})
+    client._session.post = lambda url, **k: _FakeResp(AUTH0_LOGIN_URL, status_code=400, text=AUTH0_SIGNIN_HTML)
+    with pytest.raises(AuthError) as excinfo:
+        client.login()
+    assert not isinstance(excinfo.value, LoginFlowError)
+
+    client = _login_client({
+        IDENTITY + "/oidc/v1/authorize": _FakeResp(IDENTITY + "/signin-service/v1/x/login", text=SIGNIN_HTML),
+        IDENTITY + "/signin-service/v1/x/register": _FakeResp(IDENTITY + "/signin-service/v1/x/register",
+                                                              text=REGISTER_HTML),
+    })
+    client._session.post = lambda url, **k: _redirect(url, IDENTITY + "/signin-service/v1/x/register")
+    with pytest.raises(AuthError, match="check the email address") as excinfo:
+        client.login()
+    assert not isinstance(excinfo.value, LoginFlowError)
+
+
+@pytest.mark.parametrize("resp", [
+    _FakeResp(PORTAL + "/login?code=secret"),
+    _FakeResp(IDENTITY + "/v3/new-step/1a2b3c4d-5e6f-7a8b-9c0d-112233445566"),
+    _callback_resp(cookies={"other_session": "x"}),
+], ids=["portal page", "unknown identity page", "callback without access_token"])
+def test_unknown_end_of_login_is_a_login_flow_change(resp):
+    """Credentials accepted but the login ends somewhere unknown, or the
+    callback sets another session cookie: the flow changed. The message keeps
+    the query and the ids out."""
+    client = _login_client()
+    with pytest.raises(LoginFlowError) as excinfo:
+        client._finish_login(resp)  # pylint: disable=protected-access
+    assert "secret" not in str(excinfo.value) and "1a2b3c4d" not in str(excinfo.value)
 
 
 def test_user_agent_is_rfc9110_product_token():

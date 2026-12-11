@@ -260,6 +260,32 @@ These portal fields have **no native CarConnectivity model**, so they are left a
 - **Climate and residual consumption** (`additional_consumptions.*`) — the data dictionary gives no
   unit, so any unit shown would be a guess.
 
+## Troubleshooting
+
+### Login failures
+
+A failed login is retried with a growing delay (1 minute, doubling up to 1 hour), never every
+minute, so the VW identity service does not lock the account. The log says what stopped it: wrong
+email or password, terms to accept or a consent question to answer in a browser (see
+`accept_terms_on_login`), or the identity service being unavailable.
+
+### "The EU Data Act sign-in page was not recognised"
+
+VW changed its sign-in pages and the connector does not know them yet. EU Data Act 2.0.0
+(14 December 2026) announced such a change to its "Identity Kit" login, without technical details.
+Your email and password are probably fine: do not change them. The connector keeps the last known
+values and tries again every 30 to 60 minutes. Update the connector when a new version is out. If
+none is out yet, open an issue and paste the `Anonymized login trace` that follows the error in the
+log: it lists the sign-in steps with field and cookie names only, never values, cookies or
+credentials.
+
+### More data points for single-user vehicles (EU Data Act 2.0.0)
+
+EU Data Act 2.0.0 makes more continuous data available for vehicles with one registered main user
+and no additional users. Existing data requests do not get it: end the continuous data request on
+the portal and create a new one after the release. The connector picks up the new request's
+identifier on its own; new fields show up in the log as unmapped sensors until they are mapped.
+
 ## License
 
 MIT

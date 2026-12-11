@@ -61,6 +61,18 @@ LOGIN_REDIRECT_STATUSES = frozenset({301, 302, 303, 308})
 MAX_LOGIN_REDIRECTS = 10
 # Sign-in pages (identifier, password, ...) a login may go through.
 MAX_LOGIN_FORMS = 3
+# Steps kept in the anonymized login trace (EudaApiClient.login_trace).
+MAX_LOGIN_TRACE = 40
+# Page markers recorded in the login trace: name -> texts searched in the
+# lower-cased page. Same names as the HA_VAG-EU-Data-Act integration's trace,
+# so traces from both projects compare.
+LOGIN_PAGE_MARKERS = {
+    "idk_object": ("window._idk",),
+    "template_model": ("templatemodel",),
+    "csrf_token": ("csrf_token",),
+    "auth0": ("auth0", "/u/login"),
+    "error_code": ("data-error-code",),
+}
 
 OIDC_AUTHORIZE_URL = IDENTITY_BASE + "/oidc/v1/authorize"
 OIDC_CLIENT_ID = "9b58543e-1c15-4193-91d5-8a14145bebb0@apps_vw-dilab_com"
@@ -139,6 +151,21 @@ class PortalMovedError(ApiError):
 
 class AuthError(ApiError):
     """Authentication failed or session expired."""
+
+
+class LoginFlowError(AuthError):
+    """The sign-in pages no longer match any flow the client knows.
+
+    Not a credentials problem: VW changed its login (as announced for EU Data
+    Act 2.0.0 on 2026-12-14, "Identity Kit (IDK) authentication process") and
+    the connector needs an update. Still an ``AuthError``, so the login back-off
+    applies. ``trace`` holds the anonymized steps of the failed login (see
+    ``EudaApiClient.login_trace``) for a bug report.
+    """
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message)
+        self.trace: List[Dict[str, object]] = []
 
 
 def _retry_after_seconds(response: requests.Response) -> Optional[int]:
@@ -305,6 +332,90 @@ class _LoginForm:  # pylint: disable=too-few-public-methods
         return data
 
 
+def _page_hints(url: str, html: str, action: Optional[str] = None) -> Tuple[str, ...]:
+    """Lower-cased form action, URL path, templateModel postAction and template of a page."""
+    if action is None:
+        action = _parse_form(html).action
+    model = _extract_template_model(html)
+    return tuple(hint.lower() for hint in (action or "", urlparse(url).path, str(model.get("postAction") or ""),
+                                           str(model.get("template") or "")))
+
+
+def _is_registration_page(url: str, html: str) -> bool:
+    """True for an account creation page (signin-service ``register``, Auth0 ``/u/signup``).
+
+    The identity service sends an unknown email there: a credentials problem,
+    not a changed login flow.
+    """
+    return _is_registration_hint(_page_hints(url, html))
+
+
+def _is_registration_hint(hints: Tuple[str, ...]) -> bool:
+    return any(word in hint for hint in hints for word in ("register", "signup"))
+
+
+def _redact_path(path: str) -> str:
+    """``path`` with the segments that may identify the user replaced by ``*``.
+
+    Identity URLs carry user and client ids (e.g. ``.../consent/marketing/
+    <user-id>/<client-id>/0``): any segment holding an ``@``, a long hex/uuid
+    run or several digits is dropped, the readable route names are kept.
+    """
+    def _keep(segment: str) -> bool:
+        return not ("@" in segment or re.search(r"[0-9a-fA-F-]{16,}", segment)
+                    or sum(c.isdigit() for c in segment) >= 4)
+    return "/".join(segment if _keep(segment) else "*" for segment in path.split("/"))
+
+
+def _trace_entry(step: str, resp) -> Dict[str, object]:
+    """One anonymized step of the login trace.
+
+    Records where the step landed (host and redacted path, never the query),
+    the HTTP status, the redirect target, and what the page holds: NAMES of
+    the fields (after merging the templateModel/csrf_token ones) and cookies,
+    the form action path, the templateModel template and key names, and
+    markers (form count, ``window._IDK``, ``csrf_token``, Auth0, error code,
+    size). Never a value, a cookie or a credential, so it can be pasted into a
+    public bug report.
+    """
+    parsed = urlparse(getattr(resp, "url", "") or "")
+    entry: Dict[str, object] = {"step": step, "status": getattr(resp, "status_code", None),
+                                "url": f"{parsed.netloc}{_redact_path(parsed.path)}"}
+    location = (getattr(resp, "headers", None) or {}).get("Location")
+    if location:
+        target = urlparse(urljoin(getattr(resp, "url", "") or "", location))
+        entry["location"] = f"{target.netloc}{_redact_path(target.path)}"
+    cookies = getattr(resp, "cookies", None)
+    if cookies:
+        entry["cookies"] = sorted(set(cookies.keys()))
+    html = getattr(resp, "text", "") or ""
+    if not isinstance(html, str) or not html:
+        return entry
+    fields, action = _login_fields(html)
+    entry["fields"] = sorted(fields)
+    if action:
+        entry["action"] = _redact_path(urlparse(action).path)
+    model = _extract_template_model(html)
+    if model:
+        template = model.get("template")
+        if isinstance(template, str):
+            entry["template"] = template
+        entry["model_keys"] = sorted(model)
+    lowered = html.lower()
+    markers: Dict[str, object] = {"forms": lowered.count("<form")}
+    markers.update({name: any(needle in lowered for needle in needles)
+                    for name, needles in LOGIN_PAGE_MARKERS.items()})
+    markers["bytes"] = len(html)
+    entry["markers"] = markers
+    return entry
+
+
+def format_login_trace(trace: List[Dict[str, object]]) -> str:
+    """The login trace as one line per step, for a log message or a bug report."""
+    return "\n".join(f"  {i}. " + ", ".join(f"{key}={value}" for key, value in entry.items())
+                     for i, entry in enumerate(trace, 1))
+
+
 def _detect_login_form(url: str, html: str) -> Optional[_LoginForm]:
     """Recognise the sign-in form on an identity page from its content alone.
 
@@ -331,10 +442,8 @@ def _detect_login_form(url: str, html: str) -> Optional[_LoginForm]:
     Returns None when the page holds no sign-in form.
     """
     fields, action = _login_fields(html)
-    model = _extract_template_model(html)
-    hints = tuple(hint.lower() for hint in (action or "", urlparse(url).path, str(model.get("postAction") or ""),
-                                            str(model.get("template") or "")))
-    if any(word in hint for hint in hints for word in ("register", "signup")):
+    hints = _page_hints(url, html, action)
+    if _is_registration_hint(hints):
         return None
     if "hmac" in fields and "_csrf" in fields:
         asks_password = any("authenticate" in hint for hint in hints)
@@ -525,6 +634,8 @@ class EudaApiClient:
         # Where the portal lives for this session: BASE_URL until VW moves it
         # (see _follow_portal_move).
         self._base_url = BASE_URL
+        # Anonymized steps of the last login (see _trace_entry).
+        self.login_trace: List[Dict[str, object]] = []
 
     @property
     def base_url(self) -> str:
@@ -556,7 +667,11 @@ class EudaApiClient:
         If the portal announces a move during the login (permanent redirect to
         another VW host), the login starts over once on the new host, with a
         redirect_uri there.
+
+        ``login_trace`` holds the anonymized steps of this login afterwards;
+        a ``LoginFlowError`` carries a copy of it.
         """
+        self.login_trace = []
         try:
             try:
                 self._do_login()
@@ -565,7 +680,15 @@ class EudaApiClient:
                 self._do_login()
         except requests.RequestException as err:
             raise ApiError(f"Network error during login: {err}") from err
+        except LoginFlowError as err:
+            err.trace = list(self.login_trace)
+            raise
         self._logged_in = True
+
+    def _trace(self, step: str, resp) -> None:
+        """Record an anonymized login step (bounded to MAX_LOGIN_TRACE)."""
+        if len(self.login_trace) < MAX_LOGIN_TRACE:
+            self.login_trace.append(_trace_entry(step, resp))
 
     def _do_login(self) -> None:
         # No priming GET of the portal home page: VW asked community clients
@@ -578,6 +701,7 @@ class EudaApiClient:
         authorize_url = self._build_authorize_url()
         LOG.debug("login step1: authorize url = %s", authorize_url)
         resp = self._session.get(authorize_url, timeout=self._timeout)
+        self._trace("sign-in page", resp)
         _raise_for_unavailable_login(resp, "sign-in page")
         signin_url = resp.url
         signin_html = resp.text
@@ -595,13 +719,20 @@ class EudaApiClient:
         for _ in range(MAX_LOGIN_FORMS):
             form = _detect_login_form(url, html)
             if form is None or (email_sent and not form.asks_password):
-                # The email was not taken: no form, or the identifier form again.
                 if not email_sent:
+                    # Nothing recognisable on the first sign-in page.
                     fields, _action = _login_fields(html)
-                    raise AuthError(f"Could not parse the sign-in form (fields found: {sorted(fields)})")
+                    raise LoginFlowError(f"Could not parse the sign-in form (fields found: {sorted(fields)})")
+                # The email was not taken: the identifier form again, an
+                # account creation page or an error message are about the
+                # account; any other page is a flow this client does not know.
                 err = _login_error(html)
-                raise AuthError(err or "Identity portal did not return the password form - check the "
-                                "email address (or the login flow changed)")
+                if err:
+                    raise AuthError(err)
+                if form is not None or _is_registration_page(url, html):
+                    raise AuthError("Identity portal did not return the password form - check the email address")
+                raise LoginFlowError("Identity portal did not return a recognisable password form after the email "
+                                     f"(fields found: {sorted(_login_fields(html)[0])})")
             target = urlparse(form.post_url)
             if target.scheme != "https" or target.netloc.lower() != IDENTITY_HOST:
                 raise AuthError(f"Sign-in form posts to an unexpected location ({target.scheme}://{target.netloc})")
@@ -614,6 +745,7 @@ class EudaApiClient:
                 allow_redirects=False,
                 timeout=self._timeout,
             )
+            self._trace(f"{form.kind} {form.step} POST", resp)
             _raise_for_unavailable_login(resp, form.step)
             resp = self._follow_login_redirects(resp)
             if form.asks_password or _is_portal_callback(resp.url, self._portal_host):
@@ -625,7 +757,7 @@ class EudaApiClient:
             email_sent = True
             url, html = resp.url, resp.text
             LOG.debug("login: after %s status=%s url=%s", form.step, resp.status_code, urlparse(url).path)
-        raise AuthError(f"Login did not reach the password form within {MAX_LOGIN_FORMS} sign-in pages")
+        raise LoginFlowError(f"Login did not reach the password form within {MAX_LOGIN_FORMS} sign-in pages")
 
     def _follow_login_redirects(self, resp: requests.Response) -> requests.Response:
         """Follow the post-credentials redirects up to the portal callback.
@@ -651,6 +783,7 @@ class EudaApiClient:
                 resp = self._session.post(skip_url, data=form,
                                           headers={"Referer": resp.url, "Origin": IDENTITY_BASE},
                                           allow_redirects=False, timeout=self._timeout)
+                self._trace("marketing consent skip", resp)
                 skipped_v2 = True
                 continue
             if resp.status_code not in LOGIN_REDIRECT_STATUSES:
@@ -676,6 +809,7 @@ class EudaApiClient:
             LOG.debug("login: redirect HTTP %s -> %s", resp.status_code, parsed.path)
             resp = self._session.get(target, headers={"Referer": resp.url},
                                      allow_redirects=False, timeout=self._timeout)
+            self._trace("redirect", resp)
         raise AuthError(f"Login redirect chain exceeded {MAX_LOGIN_REDIRECTS} hops")
 
     def _finish_login(self, resp: requests.Response, _terms_retried: bool = False) -> None:
@@ -693,7 +827,7 @@ class EudaApiClient:
             if resp.status_code >= 400:
                 raise AuthError(f"Login callback rejected (HTTP {resp.status_code})")
             if "access_token" not in resp.cookies:
-                raise AuthError("Login callback did not establish a session (access_token cookie missing)")
+                raise LoginFlowError("Login callback did not establish a session (access_token cookie missing)")
             LOG.debug("login step4: access_token cookie received")
             return
 
@@ -760,7 +894,8 @@ class EudaApiClient:
                 or "signin-service" in landing or "/error" in landing):
             raise AuthError("Login failed - check email and password")
         ended = urlparse(landing)
-        raise AuthError(f"Login did not complete (ended at {ended.scheme}://{ended.netloc}{ended.path})")
+        raise LoginFlowError(f"Login did not complete (ended at {ended.scheme}://{ended.netloc}"
+                             f"{_redact_path(ended.path)})")
 
     def _accept_terms(self, url: str, html: str) -> requests.Response:
         """POST the acceptance form of a terms-and-conditions interstitial.
@@ -797,8 +932,10 @@ class EudaApiClient:
                  document.get("name") or document.get("textId") or "?",
                  document.get("majorVersion", "?"), document.get("minorVersion", "?"))
         LOG.debug("login terms: POST acceptance to %s fields=%s", action, sorted(fields))
-        return self._session.post(action, data=fields, headers={"Referer": url},
+        resp = self._session.post(action, data=fields, headers={"Referer": url},
                                   allow_redirects=False, timeout=self._timeout)
+        self._trace("terms acceptance POST", resp)
+        return resp
 
     def _build_authorize_url(self) -> str:
         """Construct the OIDC authorize URL (bypasses the broken AEM servlet)."""
@@ -880,6 +1017,10 @@ class EudaApiClient:
                 LOG.debug("relation for %s: nickname=%r", veh["vin"], nickname)
                 if nickname:
                     veh["nickname"] = nickname
+            except AuthError:
+                # A failed re-login is not a missing nickname: each further
+                # vehicle would run the whole login again.
+                raise
             except ApiError as err:
                 LOG.debug("Could not fetch nickname for %s: %s", veh["vin"], err)
         return vehicles
