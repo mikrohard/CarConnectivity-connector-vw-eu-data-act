@@ -784,6 +784,7 @@ class EudaApiClient:
                                           headers={"Referer": resp.url, "Origin": IDENTITY_BASE},
                                           allow_redirects=False, timeout=self._timeout)
                 self._trace("marketing consent skip", resp)
+                self._raise_if_consent_not_skipped(resp)
                 skipped_v2 = True
                 continue
             if resp.status_code not in LOGIN_REDIRECT_STATUSES:
@@ -809,8 +810,27 @@ class EudaApiClient:
             LOG.debug("login: redirect HTTP %s -> %s", resp.status_code, parsed.path)
             resp = self._session.get(target, headers={"Referer": resp.url},
                                      allow_redirects=False, timeout=self._timeout)
-            self._trace("redirect", resp)
+            self._trace("marketing consent callback" if callback else "redirect", resp)
+            if callback:
+                self._raise_if_consent_not_skipped(resp)
         raise AuthError(f"Login redirect chain exceeded {MAX_LOGIN_REDIRECTS} hops")
+
+    def _raise_if_consent_not_skipped(self, resp: requests.Response) -> None:
+        """Report a marketing consent page the identity service would not let us skip.
+
+        Since 2026-12-12 the identity service can queue several consent pages
+        after the sign-in. Skipping then fails with HTTP 500 until the account
+        holder answers them in a browser ("Not now" is enough):
+        TommiG1/HA_VAG-EU-Data-Act#96. Without this the error read "VW identity
+        service unavailable", which never heals by waiting. 429 keeps its
+        rate-limit handling; the login back-off still applies.
+        """
+        if resp.status_code >= 500:
+            raise AuthError(
+                "Login interrupted: the identity provider asks this account consent questions and "
+                f"refused to skip them (HTTP {resp.status_code}). Complete one login in a browser at "
+                f"{self._base_url} and answer them ('Not now' is enough). See connector issue #49."
+            )
 
     def _finish_login(self, resp: requests.Response, _terms_retried: bool = False) -> None:
         """Judge where the credentials redirect chain stopped.

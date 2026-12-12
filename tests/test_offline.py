@@ -32,7 +32,7 @@ from carconnectivity_connectors.vw_eu_data_act.client import (
     format_login_trace,
 )
 from carconnectivity_connectors.vw_eu_data_act.connector import (
-    Connector, _filename_timestamp, KNOWN_MAPPED_FIELDS,
+    Connector, _filename_timestamp, _log_euda_v2_notice, KNOWN_MAPPED_FIELDS,
     _charge_mode, _charge_mode_flat, VWEudaChargeMode,
     KEY_PRIMARY_RANGE, KEY_PRIMARY_RANGE_UNIT,
 )
@@ -740,6 +740,17 @@ def test_background_loop_waits_longer_when_the_login_flow_changed(connector, cap
     assert all("probably fine" in m for m in messages if "not recognised" in m)
     assert sum("Anonymized login trace" in m for m in messages) == 1
     assert "identity.vwgroup.io/new/login" in next(m for m in messages if "Anonymized login trace" in m)
+
+
+def test_euda_v2_notice_is_logged_only_around_the_release(caplog):
+    """The startup heads-up about EU Data Act 2.0.0 (as vwgroup-connect-ha
+    shows it) is logged before February 2027 and dropped afterwards."""
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        _log_euda_v2_notice(datetime(2026, 12, 12, tzinfo=timezone.utc))
+        _log_euda_v2_notice(datetime(2027, 2, 1, tzinfo=timezone.utc))
+    messages = [record.getMessage() for record in caplog.records if "EU Data Act 2.0.0" in record.getMessage()]
+    assert len(messages) == 1
+    assert "not your password" in messages[0] and "one registered main user" in messages[0]
 
 
 def test_login_failure_while_refreshing_the_identifier_reaches_the_back_off(connector):
@@ -1990,6 +2001,44 @@ def test_login_skips_marketing_consent_v2_without_consenting():
     assert kwargs["data"] == {"relayState": "r1", "state": "s1"}
     assert kwargs["allow_redirects"] is False
     assert kwargs["headers"]["Origin"] == IDENTITY
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_login_marketing_consent_v2_skip_refused_asks_for_a_browser_login(status):
+    """Several queued consent pages make the skip POST fail with HTTP 500
+    (TommiG1/HA_VAG-EU-Data-Act#96, 2026-12-12) until they are answered in a
+    browser: the message says so instead of "identity service unavailable",
+    and the skip is POSTed once."""
+    client = _login_client({MARKETING_V2_PAGE: _FakeResp(MARKETING_V2_PAGE + "?relayState=r1&state=s1")})
+    _record_posts(client, {MARKETING_V2_SKIP: _FakeResp(MARKETING_V2_SKIP, status_code=status, text="[{}]")})
+    start = _redirect(IDENTITY + "/u/login/password", MARKETING_V2_PAGE + "?relayState=r1&state=s1")
+
+    with pytest.raises(AuthError, match=rf"refused to skip them \(HTTP {status}\)\. Complete one login in a "
+                                        r"browser") as excinfo:
+        client._finish_login(client._follow_login_redirects(start))  # pylint: disable=protected-access
+    assert "unavailable" not in str(excinfo.value)
+    assert not isinstance(excinfo.value, LoginFlowError)
+    assert len(client.posts) == 1
+
+
+def test_login_marketing_consent_callback_refused_asks_for_a_browser_login():
+    """Same for the classic consent page: its callback answering 5xx means the
+    questions must be answered in a browser."""
+    identity_callback = IDENTITY + "/oidc/v1/oauth/client/callback"
+    client = _login_client({identity_callback: _FakeResp(identity_callback, status_code=500)})
+    start = _redirect(IDENTITY + "/signin-service/v1/x/login/authenticate",
+                      MARKETING_PAGE + "?" + urlencode({"callback": identity_callback}))
+    with pytest.raises(AuthError, match="refused to skip them"):
+        client._follow_login_redirects(start)  # pylint: disable=protected-access
+
+
+def test_login_marketing_consent_v2_skip_rate_limited_keeps_the_rate_limit():
+    client = _login_client({MARKETING_V2_PAGE: _FakeResp(MARKETING_V2_PAGE + "?relayState=r1&state=s1")})
+    _record_posts(client, {MARKETING_V2_SKIP: _FakeResp(MARKETING_V2_SKIP, status_code=429,
+                                                        headers={"Retry-After": "60"})})
+    start = _redirect(IDENTITY + "/u/login/password", MARKETING_V2_PAGE + "?relayState=r1&state=s1")
+    with pytest.raises(TooManyRequestsError):
+        client._finish_login(client._follow_login_redirects(start))  # pylint: disable=protected-access
 
 
 def test_login_marketing_consent_v2_shown_again_is_reported():

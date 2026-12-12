@@ -79,6 +79,26 @@ AUTH_BACKOFF_MAX = timedelta(hours=1)
 # adds logins against the VW identity service.
 LOGIN_FLOW_BACKOFF_MIN = timedelta(minutes=30)
 LOGIN_FLOW_ISSUES_URL = "https://github.com/mikrohard/CarConnectivity-connector-vw-eu-data-act/issues"
+# Until when the startup notice about EU Data Act 2.0.0 (14 December 2026) is
+# logged; afterwards it is old news.
+EUDA_V2_NOTICE_UNTIL = datetime(2027, 2, 1, tzinfo=timezone.utc)
+
+
+def _log_euda_v2_notice(now: "Optional[datetime]" = None) -> None:
+    """Log, once per start and only around the release, what EU Data Act 2.0.0 changes.
+
+    The same heads-up the vwgroup-connect-ha integration shows (its PR #2386):
+    a failing login after 14 December 2026 is most likely VW's sign-in change,
+    not the password, and single-user vehicles can get more data on a
+    recreated data request.
+    """
+    if (now or datetime.now(tz=timezone.utc)) >= EUDA_V2_NOTICE_UNTIL:
+        return
+    LOG.info('VW plans EU Data Act 2.0.0 for 14 December 2026. It changes the portal sign-in: if the login '
+             'fails around that date, it is most likely this change and not your password, and a connector '
+             'update will follow. Vehicles with one registered main user and no additional users also get more '
+             'continuous data, but only on a data request created after the release: end the current one on the '
+             'portal and create a new one.')
 MIN_INTERVAL = timedelta(seconds=60)
 
 # Map the portal's charge-state enum to the generic CarConnectivity enum.
@@ -797,6 +817,7 @@ class Connector(BaseConnector):
     # -- lifecycle ---------------------------------------------------------
 
     def startup(self) -> None:
+        _log_euda_v2_notice()
         self._background_thread = threading.Thread(target=self._background_loop, daemon=False)
         self._background_thread.name = 'carconnectivity.connectors.vw_eu_data_act-background'
         self._background_thread.start()
