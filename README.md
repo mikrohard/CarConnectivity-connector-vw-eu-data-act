@@ -271,8 +271,11 @@ email or password, terms to accept or a consent question to answer in a browser 
 
 ### "The EU Data Act sign-in page was not recognised"
 
-VW changed its sign-in pages and the connector does not know them yet. EU Data Act 2.0.0
-(14 December 2026) announced such a change to its "Identity Kit" login, without technical details.
+VW changed its sign-in pages and the connector does not know them yet. With EU Data Act 2.0.0
+(live since 17 December 2026) VW moves brands one at a time to a new sign-in service
+(`group.identity.vwgroup.io`): Audi, Škoda and Bentley first. The connector starts the sign-in
+through the portal, like its login button, so the portal picks the service for your brand and a
+later move needs no update; it only uses its own sign-in address when the portal does not answer.
 Your email and password are probably fine: do not change them. The connector keeps the last known
 values and tries again every 30 to 60 minutes. Update the connector when a new version is out. If
 none is out yet, open an issue and paste the `Anonymized login trace` that follows the error in the
@@ -282,8 +285,10 @@ credentials.
 ### More data points for single-user vehicles (EU Data Act 2.0.0)
 
 EU Data Act 2.0.0 makes more continuous data available for vehicles with one registered main user
-and no additional users. Existing data requests do not get it: end the continuous data request on
-the portal and create a new one after the release. The connector picks up the new request's
+and no additional users (529 of the 1,569 data points in VW's
+[Continuous Vehicle Data Catalog](https://github.com/VWGroupDatahubOrg/EUDA/tree/main/vehicle-data-catalog/continuous),
+such as GPS position and speed). Existing data requests do not get it: end the continuous data
+request on the portal and create a new one. The connector picks up the new request's
 identifier on its own; new fields show up in the log as unmapped sensors until they are mapped.
 
 ## License
