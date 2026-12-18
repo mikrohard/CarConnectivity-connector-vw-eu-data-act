@@ -1798,15 +1798,29 @@ def _callback_resp(cookies=None):
                      cookies={"access_token": "tok"} if cookies is None else cookies)
 
 
+AUTH_START = PORTAL + "/services/redirect/authentication"
+
+
+def _portal_start_redirect(authorize_url, url=AUTH_START + "?brand=X&method=login"):
+    """The portal login start: a redirect.html page wrapping the authorize URL."""
+    return _redirect(url, PORTAL + "/content/euda/si/sl/redirect.html?" + urlencode({"redirect": authorize_url}))
+
+
 def _login_client(routes=None, accept=False, brand="VOLKSWAGEN_PASSENGER_CARS"):
     """Client whose GETs are answered from ``routes`` (url without query ->
-    response) and recorded, so tests can assert what was (not) fetched."""
+    response) and recorded, so tests can assert what was (not) fetched.
+
+    Unless ``routes`` says otherwise, the portal's login start points at the
+    classic authorize URL, as it does for brands still on the classic
+    identity service."""
     client = EudaApiClient(email="u", password="p", accept_terms_on_login=accept, brand=brand)
     client.gets = []
+    routes = dict(routes or {})
+    routes.setdefault(AUTH_START, _portal_start_redirect(client._build_authorize_url()))  # pylint: disable=protected-access
 
     def _get(url, **kwargs):
         client.gets.append((url, kwargs))
-        return (routes or {})[url.split("?", 1)[0]]
+        return routes[url.split("?", 1)[0]]
 
     client._session.get = _get
     return client
@@ -2266,7 +2280,7 @@ def test_full_login_flow_follows_vw_requirements(brand):
     client.login()
 
     fetched = [url.split("?", 1)[0] for url, _ in client.gets]
-    assert fetched == [IDENTITY + "/oidc/v1/authorize", PORTAL + "/services/callbacklogin"]
+    assert fetched == [AUTH_START, IDENTITY + "/oidc/v1/authorize", PORTAL + "/services/callbacklogin"]
     assert posts[0][0] == IDENTITY + "/signin-service/v1/x/login/identifier"
     assert posts[0][1]["email"] == "u" and "password" not in posts[0][1]
     assert posts[1][0] == IDENTITY + "/signin-service/v1/x/login/authenticate"
@@ -2311,8 +2325,133 @@ def test_full_login_flow_auth0_universal_login(brand):
     assert data == {"state": "s1", "username": "u", "password": "p"}
     assert kwargs["allow_redirects"] is False
     assert [u.split("?", 1)[0] for u, _ in client.gets] == [
-        IDENTITY + "/oidc/v1/authorize", resume, identity_callback, PORTAL + "/services/callbacklogin"]
+        AUTH_START, IDENTITY + "/oidc/v1/authorize", resume, identity_callback, PORTAL + "/services/callbacklogin"]
     assert client._logged_in  # pylint: disable=protected-access
+
+
+GROUP_IDENTITY = "https://group.identity.vwgroup.io"
+
+
+@pytest.mark.parametrize("brand", sorted(BRANDS))
+def test_login_follows_the_identity_service_the_portal_picks(brand):
+    """EU Data Act 2.0.0 (2026-12-17): the portal moves brands one at a time to
+    group.identity.vwgroup.io and its callback checks a login_nonce cookie set
+    by its own login start. The client starts there like the login button
+    (brand key, Referer of the login page) and follows the service the portal
+    picks, whatever the brand: a later move needs no update."""
+    resume = GROUP_IDENTITY + "/authorize/resume"
+    authorize = (GROUP_IDENTITY + "/authorize?client_id=c&response_type=code&nonce=n1&state=s0"
+                 "&redirect_uri=" + PORTAL + "/login")
+    login_url = GROUP_IDENTITY + "/u/login?state=s1"
+    client = _login_client(brand=brand, routes={
+        AUTH_START: _portal_start_redirect(authorize),
+        GROUP_IDENTITY + "/authorize": _FakeResp(login_url, text=AUTH0_SIGNIN_HTML),
+        resume: _redirect(resume + "?state=s1", CALLBACK_URL),
+        PORTAL + "/services/callbacklogin": _callback_resp(),
+    })
+    posts = []
+
+    def _post(url, data=None, **kwargs):
+        posts.append((url, data, kwargs))
+        return _redirect(url, "/authorize/resume?state=s1")
+
+    client._session.post = _post
+    client.login()
+
+    start_url, start_kwargs = client.gets[0]
+    assert start_url.split("?", 1)[0] == AUTH_START
+    assert f"brand={BRANDS[brand].key}" in start_url and "method=login" in start_url
+    assert start_kwargs["headers"]["Referer"] == PORTAL + "/si/sl/login.html"
+    assert start_kwargs["allow_redirects"] is False
+    assert client.gets[1][0] == authorize
+    assert [(url, data) for url, data, _ in posts] == [
+        (login_url, {"state": "s1", "username": "u", "password": "p"})]
+    assert client._logged_in  # pylint: disable=protected-access
+
+
+def test_login_start_tries_the_portal_default_locale_once():
+    """The servlet answers HTTP 500 for a Referer it does not accept: the
+    portal's own de/en login page is tried once before giving up."""
+    client = _login_client()
+    authorize = client._build_authorize_url()  # pylint: disable=protected-access
+    answers = [_FakeResp(AUTH_START, status_code=500), _portal_start_redirect(authorize)]
+    referers = []
+
+    def _get(url, **kwargs):
+        referers.append(kwargs["headers"]["Referer"])
+        return answers.pop(0)
+
+    client._session.get = _get
+    assert client._portal_authorize_url() == authorize  # pylint: disable=protected-access
+    assert referers == [PORTAL + "/si/sl/login.html", PORTAL + "/de/en/login.html"]
+
+
+def test_login_falls_back_to_the_classic_identity_service(monkeypatch):
+    """If the portal does not start the login, the classic authorize URL built
+    by the client is used (fine for brands not moved yet), with a warning."""
+    from carconnectivity_connectors.vw_eu_data_act import client as client_module  # pylint: disable=import-outside-toplevel
+    warnings = []
+    monkeypatch.setattr(client_module.LOG, "warning", lambda msg, *args: warnings.append(msg % args))
+    client = _login_client(routes={
+        AUTH_START: _FakeResp(AUTH_START, status_code=500),
+        IDENTITY + "/oidc/v1/authorize": _FakeResp(IDENTITY + "/signin-service/v1/x/login", status_code=503),
+    })
+    client._session.post = lambda *a, **k: pytest.fail("POST after a failed sign-in page")
+    with pytest.raises(AuthError):
+        client.login()
+    fetched = [url.split("?", 1)[0] for url, _ in client.gets]
+    assert fetched == [AUTH_START, AUTH_START, IDENTITY + "/oidc/v1/authorize"]
+    assert any("did not start the login" in w for w in warnings)
+
+
+@pytest.mark.parametrize("location, expected", [
+    (PORTAL + "/content/euda/fr/fr/redirect.html?" + urlencode(
+        {"redirect": GROUP_IDENTITY + "/authorize?nonce=n"}), GROUP_IDENTITY + "/authorize?nonce=n"),
+    (PORTAL + "/content/euda/fr/fr/redirect.html?" + urlencode(
+        {"redirect": IDENTITY + "/oidc/v1/authorize?a=1"}), IDENTITY + "/oidc/v1/authorize?a=1"),
+    (GROUP_IDENTITY + "/authorize?nonce=n", GROUP_IDENTITY + "/authorize?nonce=n"),
+    (PORTAL + "/content/euda/fr/fr/redirect.html?" + urlencode(
+        {"redirect": "https://evil.example/authorize"}), None),
+    (PORTAL + "/content/euda/fr/fr/redirect.html?" + urlencode(
+        {"redirect": "http://group.identity.vwgroup.io/authorize"}), None),
+    (PORTAL + "/content/euda/fr/fr/login.html", None),
+    ("https://identity.vwgroup.io.evil.example/authorize", None),
+])
+def test_authorize_url_from_portal_redirect(location, expected):
+    """Only an https authorize URL on a VW identity host is taken from the
+    portal's login start: credentials are never sent anywhere else."""
+    from carconnectivity_connectors.vw_eu_data_act.client import (  # pylint: disable=import-outside-toplevel
+        PORTAL_HOST, _authorize_url_from_redirect)
+    assert _authorize_url_from_redirect(location, PORTAL_HOST) == expected
+
+
+def test_portal_login_start_to_a_foreign_host_falls_back():
+    """A login start pointing outside the VW identity hosts is ignored."""
+    client = _login_client(routes={AUTH_START: _portal_start_redirect("https://evil.example/authorize")})
+    assert client._portal_authorize_url() is None  # pylint: disable=protected-access
+
+
+def test_group_identity_service_pages_are_handled_like_the_classic_one():
+    """Bad credentials and the v2 marketing consent page are recognised on the
+    group identity service too; the skip POST carries that service's Origin."""
+    from carconnectivity_connectors.vw_eu_data_act.client import (  # pylint: disable=import-outside-toplevel
+        _is_sign_in_page_again, _marketing_consent_v2_skip)
+    assert _is_sign_in_page_again(GROUP_IDENTITY + "/u/login?state=s1", AUTH0_SIGNIN_HTML)
+    consent = GROUP_IDENTITY + "/v2/login/ui/marketing-consent?relayState=r1&state=s1"
+    assert _marketing_consent_v2_skip(consent) == (
+        GROUP_IDENTITY + "/v2/login/ui/marketing-consent/skip", {"relayState": "r1", "state": "s1"})
+
+    client = _login_client()
+    posts = []
+
+    def _post(url, data=None, **kwargs):
+        posts.append((url, kwargs["headers"]))
+        return _redirect(url, CALLBACK_URL)
+
+    client._session.post = _post
+    client._session.get = lambda url, **kwargs: _callback_resp()
+    client._follow_login_redirects(_FakeResp(consent))  # pylint: disable=protected-access
+    assert posts[0][1]["Origin"] == GROUP_IDENTITY
 
 
 def test_login_auth0_split_identifier_and_password_pages():
@@ -2461,7 +2600,8 @@ def test_unrecognised_sign_in_page_is_a_login_flow_change_with_a_trace():
         client.login()
     trace = excinfo.value.trace
     assert trace == client.login_trace
-    assert trace == [{"step": "sign-in page", "status": 200, "url": "identity.vwgroup.io/u/login",
+    assert trace[0]["step"] == "portal login start"
+    assert trace[1:] == [{"step": "sign-in page", "status": 200, "url": "identity.vwgroup.io/u/login",
                       "fields": ["otp", "state"], "action": "/new/login",
                       "markers": {"forms": 1, "idk_object": False, "template_model": False, "csrf_token": False,
                                   "auth0": False, "error_code": False, "bytes": len(
@@ -2488,12 +2628,12 @@ def test_full_login_trace_holds_no_values():
     client.login()
 
     steps = [entry["step"] for entry in client.login_trace]
-    assert steps == ["sign-in page", "signin-service identifier step POST",
+    assert steps == ["portal login start", "sign-in page", "signin-service identifier step POST",
                      "signin-service password step POST", "redirect"]
-    assert client.login_trace[1]["fields"] == ["_csrf", "hmac", "relayState"]
-    assert client.login_trace[1]["markers"]["idk_object"] is True
-    assert client.login_trace[1]["model_keys"] == ["hmac", "relayState"]
-    assert client.login_trace[3]["cookies"] == ["access_token"]
+    assert client.login_trace[2]["fields"] == ["_csrf", "hmac", "relayState"]
+    assert client.login_trace[2]["markers"]["idk_object"] is True
+    assert client.login_trace[2]["model_keys"] == ["hmac", "relayState"]
+    assert client.login_trace[4]["cookies"] == ["access_token"]
     text = format_login_trace(client.login_trace)
     for value in ("c1", "r1", "h1", "c2", "r2", "h2", "tok", "code", "state"):
         assert not re.search(rf"\b{value}\b", text), value
@@ -2525,7 +2665,7 @@ def test_unknown_page_after_the_email_is_a_login_flow_change():
     with pytest.raises(LoginFlowError, match="recognisable password form") as excinfo:
         client.login()
     assert [entry["step"] for entry in excinfo.value.trace] == [
-        "sign-in page", "signin-service identifier step POST", "redirect"]
+        "portal login start", "sign-in page", "signin-service identifier step POST", "redirect"]
 
 
 def test_page_error_after_the_email_stays_an_account_problem():

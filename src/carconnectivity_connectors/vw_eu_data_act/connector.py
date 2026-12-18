@@ -94,11 +94,12 @@ def _log_euda_v2_notice(now: "Optional[datetime]" = None) -> None:
     """
     if (now or datetime.now(tz=timezone.utc)) >= EUDA_V2_NOTICE_UNTIL:
         return
-    LOG.info('VW plans EU Data Act 2.0.0 for 14 December 2026. It changes the portal sign-in: if the login '
-             'fails around that date, it is most likely this change and not your password, and a connector '
-             'update will follow. Vehicles with one registered main user and no additional users also get more '
-             'continuous data, but only on a data request created after the release: end the current one on the '
-             'portal and create a new one.')
+    LOG.info('EU Data Act 2.0.0 is live since 17 December 2026. VW moves brands to a new sign-in service one '
+             'at a time (Audi, Skoda and Bentley first); the connector starts the sign-in through the portal, '
+             'which picks the service for your brand. If the login still fails, it is most likely a further '
+             'sign-in change and not your password. Vehicles with one registered main user and no additional '
+             'users also get more continuous data, but only on a data request created after the release: end '
+             'the current one on the portal and create a new one.')
 MIN_INTERVAL = timedelta(seconds=60)
 
 # Map the portal's charge-state enum to the generic CarConnectivity enum.

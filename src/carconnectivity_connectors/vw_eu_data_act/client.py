@@ -41,6 +41,12 @@ BASE_URL = "https://eu-data-act.vwgroup-datahub.com"
 IDENTITY_BASE = "https://identity.vwgroup.io"
 PORTAL_HOST = urlparse(BASE_URL).netloc
 IDENTITY_HOST = urlparse(IDENTITY_BASE).netloc
+# Identity services a login may go through. With EU Data Act 2.0.0 (December
+# 2026) VW moves brands one at a time from the classic service to the group
+# one: Audi, Skoda and Bentley first, on 2026-12-17. The portal picks the
+# service per brand (see _portal_authorize_url), so a later move needs no
+# update as long as it stays on one of these hosts.
+IDENTITY_HOSTS = frozenset({IDENTITY_HOST, "group.identity.vwgroup.io"})
 # Hosts the portal used before. VW still runs them, and they only answer with
 # a permanent redirect to the current host, so a login chain may cross them.
 LEGACY_PORTAL_HOSTS = frozenset({"eu-data-act.drivesomethinggreater.com"})
@@ -50,6 +56,16 @@ LEGACY_PORTAL_HOSTS = frozenset({"eu-data-act.drivesomethinggreater.com"})
 # other host is still refused.
 PORTAL_DOMAINS = ("vwgroup-datahub.com", "drivesomethinggreater.com")
 PORTAL_MOVE_STATUSES = frozenset({301, 308})
+
+# The portal servlet behind its login button. It answers with a redirect to
+# the brand's authorize URL (wrapped in a redirect.html?redirect=... page) and
+# sets the short-lived ``login_nonce`` cookie that the callback checks for
+# brands on the group identity service. It answers HTTP 500 without a Referer
+# of the portal's login page.
+AUTH_START_PATH = "/services/redirect/authentication"
+# Locale of the Referer tried when the configured one is refused (the portal's
+# own default page).
+AUTH_START_FALLBACK_LOCALE = ("de", "en")
 
 # The portal hop that exchanges the OIDC code and sets the ``access_token``
 # session cookie. The login stops there: the localized CMS page it redirects
@@ -74,14 +90,15 @@ LOGIN_PAGE_MARKERS = {
     "error_code": ("data-error-code",),
 }
 
+# Classic authorize URL, only used when the portal does not start the login
+# (_build_authorize_url). The client_id comes from the brand (brands.py) and
+# the redirect_uri from the portal host in use.
 OIDC_AUTHORIZE_URL = IDENTITY_BASE + "/oidc/v1/authorize"
-OIDC_CLIENT_ID = "9b58543e-1c15-4193-91d5-8a14145bebb0@apps_vw-dilab_com"
 OIDC_SCOPE = "openid cars profile"
-# The OIDC redirect_uri is built from the portal host in use (_build_authorize_url).
-OIDC_REDIRECT_URI = BASE_URL + "/login"
 
-# Defaults for the OIDC ``state`` (country__language__brand), echoed back to
-# the portal callback. Overridable via connector config.
+# Locale and brand defaults, overridable via connector config: the locale
+# picks the portal login page sent as Referer and the Accept-Language; with
+# the brand it also forms the ``state`` of the classic authorize URL.
 DEFAULT_COUNTRY = "si"
 DEFAULT_LANGUAGE = "sl"
 DEFAULT_BRAND = "VOLKSWAGEN_PASSENGER_CARS"
@@ -466,7 +483,32 @@ def _is_sign_in_page_again(url: str, html: str) -> bool:
     Auth0 (``/u/login``) with HTTP 400. Judged from the content, so it holds
     for either flow and any brand.
     """
-    return urlparse(url).netloc.lower() == IDENTITY_HOST and _detect_login_form(url, html) is not None
+    return _is_identity_host(urlparse(url).netloc) and _detect_login_form(url, html) is not None
+
+
+def _is_identity_host(host: str) -> bool:
+    """Whether ``host`` is one of VW's identity services (IDENTITY_HOSTS)."""
+    return (host or "").lower() in IDENTITY_HOSTS
+
+
+def _authorize_url_from_redirect(location: str, portal_host: str) -> Optional[str]:
+    """Return the authorize URL the portal's login start points at, else None.
+
+    The servlet redirects to ``<portal>/content/euda/<cc>/<ll>/redirect.html
+    ?redirect=<authorize URL>``, a page that only forwards by JavaScript; a
+    direct redirect to the identity service is accepted too. Only an https
+    URL on an identity host qualifies: credentials are never sent elsewhere.
+    """
+    parsed = urlparse(location)
+    target = location
+    if parsed.netloc.lower() == portal_host.lower():
+        target = (parse_qs(parsed.query).get("redirect") or [""])[0]
+    target_parsed = urlparse(target)
+    if target_parsed.scheme != "https" or not _is_identity_host(target_parsed.netloc):
+        LOG.debug("login step1: unexpected portal login start redirect to %s://%s",
+                  target_parsed.scheme, target_parsed.netloc)
+        return None
+    return target
 
 
 def _login_error(html: str) -> Optional[str]:
@@ -528,11 +570,11 @@ def _marketing_consent_callback(url: str) -> Optional[str]:
     can carry raw spaces (``scopes=openid cars``).
     """
     parsed = urlparse(url)
-    if parsed.netloc.lower() != IDENTITY_HOST or "/consent/marketing/" not in parsed.path:
+    if not _is_identity_host(parsed.netloc) or "/consent/marketing/" not in parsed.path:
         return None
     callback = (parse_qs(parsed.query).get("callback") or [""])[0]
     target = urlparse(callback)
-    if (target.scheme != "https" or target.netloc.lower() != IDENTITY_HOST
+    if (target.scheme != "https" or not _is_identity_host(target.netloc)
             or target.path not in MARKETING_CALLBACK_PATHS):
         LOG.debug("login: marketing consent page without a usable callback")
         return None
@@ -553,7 +595,7 @@ def _marketing_consent_v2_skip(url: str) -> Optional[Tuple[str, Dict[str, str]]]
     """
     parsed = urlparse(url)
     path = parsed.path.rstrip("/")
-    if (parsed.scheme != "https" or parsed.netloc.lower() != IDENTITY_HOST
+    if (parsed.scheme != "https" or not _is_identity_host(parsed.netloc)
             or not path.endswith("/login/ui/marketing-consent")):
         return None
     query = parse_qs(parsed.query)
@@ -628,6 +670,11 @@ class EudaApiClient:
         resolved = resolve_brand(brand)
         self._state = f"{country}__{language}__{resolved.key}"
         self._client_id = resolved.client_id
+        # The portal's login start takes the brand key and a Referer of its
+        # localized login page (see _portal_authorize_url).
+        self._brand_key = resolved.key
+        self._country = country
+        self._language = language
         self._timeout = timeout
         self._accept_terms_on_login = accept_terms_on_login
         self._logged_in = False
@@ -694,13 +741,21 @@ class EudaApiClient:
         # No priming GET of the portal home page: VW asked community clients
         # to drop it (millions of such requests, October 2026).
 
-        # 1. Start the OIDC flow directly at the identity provider. We build the
-        #    authorize URL ourselves because the portal's
-        #    /services/redirect/authentication servlet returns HTTP 500 for
-        #    non-browser clients (it depends on AEM browser session state).
-        authorize_url = self._build_authorize_url()
-        LOG.debug("login step1: authorize url = %s", authorize_url)
-        resp = self._session.get(authorize_url, timeout=self._timeout)
+        # 1. Start the OIDC flow the way the portal's login button does: the
+        #    portal picks the identity service for the brand (classic or group,
+        #    VW moves brands one at a time since EU Data Act 2.0.0) and sets the
+        #    login_nonce cookie its callback checks. Whatever the brand, the
+        #    client then follows where the portal points. If the portal does not
+        #    answer with a usable redirect, fall back to the classic authorize
+        #    URL built here (works for brands not moved yet).
+        authorize_url = self._portal_authorize_url()
+        if authorize_url is None:
+            LOG.warning("The EU Data Act portal did not start the login; trying the classic "
+                        "identity service directly")
+            authorize_url = self._build_authorize_url()
+        LOG.debug("login step1: authorize url = %s", urlparse(authorize_url)._replace(query="").geturl())
+        resp = self._session.get(authorize_url, headers={"Referer": f"{self._base_url}/"},
+                                 timeout=self._timeout)
         self._trace("sign-in page", resp)
         _raise_for_unavailable_login(resp, "sign-in page")
         signin_url = resp.url
@@ -734,7 +789,7 @@ class EudaApiClient:
                 raise LoginFlowError("Identity portal did not return a recognisable password form after the email "
                                      f"(fields found: {sorted(_login_fields(html)[0])})")
             target = urlparse(form.post_url)
-            if target.scheme != "https" or target.netloc.lower() != IDENTITY_HOST:
+            if target.scheme != "https" or not _is_identity_host(target.netloc):
                 raise AuthError(f"Sign-in form posts to an unexpected location ({target.scheme}://{target.netloc})")
             LOG.debug("login: %s form, %s, POST to %s fields=%s", form.kind, form.step,
                       target.path, sorted(form.fields))
@@ -780,8 +835,10 @@ class EudaApiClient:
             if skip:
                 skip_url, form = skip
                 LOG.info("Login: skipping the optional marketing consent page without consenting")
+                skip_origin = urlparse(skip_url)
                 resp = self._session.post(skip_url, data=form,
-                                          headers={"Referer": resp.url, "Origin": IDENTITY_BASE},
+                                          headers={"Referer": resp.url,
+                                                   "Origin": f"{skip_origin.scheme}://{skip_origin.netloc}"},
                                           allow_redirects=False, timeout=self._timeout)
                 self._trace("marketing consent skip", resp)
                 self._raise_if_consent_not_skipped(resp)
@@ -795,7 +852,7 @@ class EudaApiClient:
             target = urljoin(resp.url, location)
             parsed = urlparse(target)
             host = parsed.netloc.lower()
-            if parsed.scheme != "https" or (host not in (IDENTITY_HOST, portal_host)
+            if parsed.scheme != "https" or (not _is_identity_host(host) and host != portal_host
                                             and host not in LEGACY_PORTAL_HOSTS):
                 moved_to = _portal_move_target(resp, portal_host)
                 if moved_to:
@@ -957,8 +1014,47 @@ class EudaApiClient:
         self._trace("terms acceptance POST", resp)
         return resp
 
+    def _portal_authorize_url(self) -> Optional[str]:
+        """Ask the portal for the brand's authorize URL, as its login button does.
+
+        GETs AUTH_START_PATH with the brand key and a Referer of the portal's
+        localized login page (without one the servlet answers HTTP 500). The
+        portal answers with a redirect towards the identity service it chose
+        for the brand and sets the ``login_nonce`` cookie (kept in the session)
+        that its callback checks for brands on the group identity service
+        (Audi, Skoda and Bentley since 2026-12-17). If the configured locale
+        is refused, the portal's default one is tried once. Returns None when
+        no usable redirect comes back; a portal move raises PortalMovedError.
+        """
+        locales = [(self._country, self._language)]
+        if AUTH_START_FALLBACK_LOCALE not in locales:
+            locales.append(AUTH_START_FALLBACK_LOCALE)
+        query = urlencode({"brand": self._brand_key, "method": "login"})
+        portal_host = self._portal_host
+        for country, language in locales:
+            resp = self._session.get(
+                f"{self._base_url}{AUTH_START_PATH}?{query}",
+                headers={"Referer": f"{self._base_url}/{country}/{language}/login.html"},
+                allow_redirects=False,
+                timeout=self._timeout,
+            )
+            self._trace("portal login start", resp)
+            moved_to = _portal_move_target(resp, portal_host)
+            if moved_to:
+                raise PortalMovedError(moved_to)
+            location = resp.headers.get("Location")
+            if resp.status_code in LOGIN_REDIRECT_STATUSES and location:
+                authorize_url = _authorize_url_from_redirect(urljoin(resp.url, location), portal_host)
+                if authorize_url:
+                    LOG.debug("login step1: portal chose %s for brand %s",
+                              urlparse(authorize_url).netloc, self._brand_key)
+                    return authorize_url
+            LOG.debug("login step1: portal login start answered HTTP %s (locale %s/%s)",
+                      resp.status_code, country, language)
+        return None
+
     def _build_authorize_url(self) -> str:
-        """Construct the OIDC authorize URL (bypasses the broken AEM servlet)."""
+        """Construct the classic OIDC authorize URL (fallback when the portal does not start the login)."""
         params = {
             "client_id": self._client_id,
             "response_type": "code",
