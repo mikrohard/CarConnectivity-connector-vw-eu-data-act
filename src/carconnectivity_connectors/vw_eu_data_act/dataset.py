@@ -364,6 +364,7 @@ class Dataset:
         """Parse a dataset JSON body into a :class:`Dataset`."""
         points: Dict[str, DataPoint] = {}
         captured = []
+        captured_fallback = []
         for item in payload.get("Data", []):
             key = item.get("key")
             if not key:
@@ -372,10 +373,22 @@ class Dataset:
             dp = DataPoint(key=key, field_name=field_name, raw_value=item.get("value", ""),
                            timestamp=parse_timestamp(item.get("timestampUtc")))
             points[key] = dp
-            if field_name == "car_captured_time":
+            # Report capture timestamps: the flat-format car_captured_time and
+            # the dotted profile_state_report.car_captured_time that EU Data Act
+            # 2.0.0 deliveries carry next to it. car_captured_utc_timestamp is
+            # only a last resort: merged payloads can hold it for other report
+            # slots (an older or later instant than the newest capture time), so
+            # it must not override a real capture time.
+            if field_name in ("car_captured_time", "profile_state_report.car_captured_time"):
                 ts = parse_timestamp(dp.raw_value)
                 if ts:
                     captured.append(ts)
+            elif field_name == "car_captured_utc_timestamp":
+                ts = parse_timestamp(dp.raw_value)
+                if ts:
+                    captured_fallback.append(ts)
+        if not captured and captured_fallback:
+            captured = captured_fallback
         if not captured:
             # Flat-format datasets name no car_captured_time field; their
             # per-entry timestampUtc ("when the car last reported this field")

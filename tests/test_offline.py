@@ -24,17 +24,23 @@ from carconnectivity.window_heating import WindowHeatings
 
 import requests
 
-from carconnectivity.units import Energy, Length, Speed
+from carconnectivity.units import Current, Energy, Heading, LatitudeLongitude, Length, Speed, Temperature
 
 from carconnectivity_connectors.vw_eu_data_act.brands import BRANDS
 from carconnectivity_connectors.vw_eu_data_act.client import (
     MAX_LOGIN_TRACE, ApiError, AuthError, EudaApiClient, LoginFlowError, PortalMovedError, _redact_path,
     format_login_trace,
 )
+from carconnectivity.vehicle import GenericVehicle
+
 from carconnectivity_connectors.vw_eu_data_act.connector import (
     Connector, _filename_timestamp, _log_euda_v2_notice, KNOWN_MAPPED_FIELDS,
     _charge_mode, _charge_mode_flat, VWEudaChargeMode,
     KEY_PRIMARY_RANGE, KEY_PRIMARY_RANGE_UNIT,
+    _altitude_metres, _heading_degrees, _coord_pair, _max_charge_current_ac,
+    _charging_scenario_state, _reported_charge_mode, _target_reachability, _driving_mode,
+    _state_from_update_reason,
+    VWEudaReportedChargeMode, VWEudaTargetReachability, VWEudaDrivingMode,
 )
 from carconnectivity_connectors.vw_eu_data_act.dataset import Dataset
 from carconnectivity_connectors.vw_eu_data_act.vehicle import VWEudaElectricVehicle, VWEudaVehicle
@@ -3709,8 +3715,18 @@ def test_raval_maps_end_to_end(connector):
     assert v.inside_temperature.value == 16.0
     assert v.inside_temperature.tags == {'connector_custom'}
     assert v.charging.settings.battery_care_target_level.value == 80
-    # The encoding of target_temperature (110) is unknown: left unset.
-    assert v.climatization.settings.target_temperature.value is None
+    # Target temperature: raw bus value 0..255 -> 10.0 + raw * 0.1 degC, so 110
+    # is 21.0 degC.
+    assert v.climatization.settings.target_temperature.value == 21.0
+    assert v.climatization.settings.target_temperature.unit == Temperature.C
+    # The four zone flags are connector attributes; any enabled zone drives the
+    # core seat_heating flag (front left/right are enabled here, rear are not).
+    assert v.climatization.settings.front_zone_left_enabled.value is True
+    assert v.climatization.settings.front_zone_right_enabled.value is True
+    assert v.climatization.settings.rear_zone_left_enabled.value is False
+    assert v.climatization.settings.rear_zone_right_enabled.value is False
+    assert v.climatization.settings.seat_heating.value is True
+    assert v.climatization.settings.mirror_heating_enabled.value is True
 
 
 def test_hv_battery_temperatures_fallback(connector):
@@ -4029,3 +4045,473 @@ def test_listing_other_errors_before_first_dataset_stay_errors(connector):
     connector.client = _ListingErrorClient(500)
     with pytest.raises(ApiError, match="HTTP 500"):
         connector.update_vehicles()
+
+
+# --- EU Data Act 2.0.0 single-user fields (unmapped-sensor log, 2026-12-21) ----
+
+def _v2_dataset(*fields) -> Dataset:
+    """Electric vehicle dataset carrying the EU Data Act 2.0.0 fields under test."""
+    data = [{"key": "v2-base", "dataFieldName": "battery_state_report.soc", "value": "50"}]
+    data += [{"key": f"v2-{i}", "dataFieldName": name, "value": value}
+             for i, (name, value) in enumerate(fields, start=1)]
+    return Dataset.from_json({"vin": VIN, "Data": data})
+
+
+def _v2_vehicle(connector, cls=VWEudaElectricVehicle):
+    garage = connector.car_connectivity.garage
+    if garage.get_vehicle(VIN) is not None:
+        garage.remove_vehicle(VIN)
+    vehicle = cls(vin=VIN, garage=garage, managing_connector=connector)
+    garage.add_vehicle(VIN, vehicle)
+    return garage, vehicle
+
+
+def test_location_maps_to_position(connector):
+    """The structured location block maps to vehicle.position: lat/lon are
+    integer microdegrees, altitude is centimetres, heading is 0.1 deg steps."""
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("location_valid", "true"),
+        ("location.latitude.value", "49453367"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8475959"), ("location.longitude.state", "VALID"),
+        ("location.altitude.value", "14745"), ("location.altitude.state", "VALID"),
+        ("location.heading.value", "2452"), ("location.heading.state", "VALID"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.position.latitude.value == pytest.approx(49.453367)
+    assert v.position.longitude.value == pytest.approx(8.475959)
+    assert v.position.latitude.unit == LatitudeLongitude.DEGREE
+    assert v.position.longitude.unit == LatitudeLongitude.DEGREE
+    assert v.position.altitude.value == pytest.approx(147.45)
+    assert v.position.altitude.unit == Length.M
+    assert v.position.heading.value == pytest.approx(245.2)
+    assert v.position.heading.unit == Heading.DEGREE
+
+
+@pytest.mark.parametrize("overrides", [
+    {"location_valid": "false"},
+    {"location.latitude.state": "INVALID"},
+    {"location.longitude.state": "INVALID"},
+    {"location.latitude.state": "UNSUPPORTED"},
+])
+def test_location_invalid_flag_or_state_vetoes_position(connector, overrides):
+    garage, _ = _v2_vehicle(connector)
+    fields = {
+        "location_valid": "true",
+        "location.latitude.value": "49453367", "location.latitude.state": "VALID",
+        "location.longitude.value": "8475959", "location.longitude.state": "VALID",
+    }
+    fields.update(overrides)
+    connector._map_dataset(VIN, _v2_dataset(*fields.items()))  # pylint: disable=protected-access
+    v = garage.get_vehicle(VIN)
+    assert v.position.latitude.value is None
+    assert v.position.longitude.value is None
+
+
+def test_location_altitude_and_heading_respect_states(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("location_valid", "false"),
+        ("location.altitude.value", "14745"), ("location.altitude.state", "VALID"),
+        ("location.heading.value", "2452"), ("location.heading.state", "VALID"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.position.altitude.value is None
+    assert v.position.heading.value is None
+
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("location.altitude.state", "ERROR"),
+        ("location.heading.value", "2452"), ("location.heading.state", "VALID"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.position.altitude.value is None
+    assert v.position.heading.value == pytest.approx(245.2)
+
+
+def test_location_decimal_degrees_and_null_island():
+    assert _coord_pair(49.45, 8.47) == (49.45, 8.47)
+    assert _coord_pair(49453367, 8475959) == (pytest.approx(49.453367), pytest.approx(8.475959))
+    assert _coord_pair(0, 0) == (None, None)
+    assert _coord_pair(91 * 1_000_000, 8 * 1_000_000) == (None, None)
+    assert _coord_pair("x", 8) == (None, None)
+
+
+def test_altitude_heading_decoders():
+    assert _altitude_metres(14745) == pytest.approx(147.45)
+    assert _altitude_metres(120) == pytest.approx(120.0)
+    assert _altitude_metres("n/a") is None
+    assert _heading_degrees(2452) == pytest.approx(245.2)
+    assert _heading_degrees(90) == pytest.approx(90.0)
+    assert _heading_degrees(24520) == pytest.approx(245.2)
+    assert _heading_degrees(40000) is None
+
+
+def test_cso_outdoor_temperature_kelvin(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("cso_v1_drivingenvironment_outdoorTemperature_subscribe", "281.1499938964844"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.outside_temperature.value == pytest.approx(8.0)
+    assert v.outside_temperature.unit == Temperature.C
+
+
+def test_cso_outdoor_temperature_is_a_fallback(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("outside_temperature", "2956"),
+        ("cso_v1_drivingenvironment_outdoorTemperature_subscribe", "281.15"),
+    ))
+    assert garage.get_vehicle(VIN).outside_temperature.value == pytest.approx(22.5)
+
+
+def test_cso_total_mileage_maps_as_odometer_fallback(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("cso_v1_vehicle_tripstatistics_total_mileage_subscribe", "18137"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.odometer.value == 18137
+    assert v.odometer.unit == Length.KM
+
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("mileage.value", "12345"),
+        ("cso_v1_vehicle_tripstatistics_total_mileage_subscribe", "18137"),
+    ))
+    assert garage.get_vehicle(VIN).odometer.value == 12345
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("100", 20.0),
+    ("110", 21.0),  # Cupra Raval sample
+    ("0", 10.0),
+    ("255", 35.5),
+    ("256", None),
+    ("-1", None),
+])
+def test_target_temperature_bus_encoding(connector, raw, expected):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("climatisation_settings.target_temperature", raw),
+    ))
+    attr = garage.get_vehicle(VIN).climatization.settings.target_temperature
+    if expected is None:
+        assert attr.value is None
+    else:
+        assert attr.value == pytest.approx(expected)
+        assert attr.unit == Temperature.C
+
+
+def test_climate_zones_drive_seat_heating_and_mirror_heating(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("climatisation_settings.climatisation_element_settings.zone_front_left_enabled", "false"),
+        ("climatisation_settings.climatisation_element_settings.zone_front_right_enabled", "false"),
+        ("climatisation_settings.climatisation_element_settings.zone_rear_left_enabled", "false"),
+        ("climatisation_settings.climatisation_element_settings.zone_rear_right_enabled", "false"),
+        ("climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled", "true"),
+    ))
+    settings = garage.get_vehicle(VIN).climatization.settings
+    assert settings.front_zone_left_enabled.value is False
+    assert settings.rear_zone_right_enabled.value is False
+    assert settings.front_zone_left_enabled.tags == {'connector_custom'}
+    assert settings.seat_heating.value is False
+    assert settings.mirror_heating_enabled.value is True
+    assert settings.mirror_heating_enabled.tags == {'connector_custom'}
+
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("climatisation_settings.climatisation_element_settings.zone_rear_left_enabled", "true"),
+    ))
+    assert garage.get_vehicle(VIN).climatization.settings.seat_heating.value is True
+
+
+def test_capture_time_uses_profile_state_report_and_iso_utc_timestamp():
+    ds = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": "a", "dataFieldName": "profile_state_report.car_captured_time", "value": "2026-12-21T10:18:11.145Z"},
+        {"key": "b", "dataFieldName": "car_captured_utc_timestamp", "value": "2026-12-21T10:03:23Z"},
+    ]})
+    assert ds.captured_at == datetime(2026, 12, 21, 10, 18, 11, 145000, tzinfo=timezone.utc)
+
+    # car_captured_utc_timestamp is only a last resort when no capture time exists.
+    ds = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": "b", "dataFieldName": "car_captured_utc_timestamp", "value": "2026-12-21T10:03:23Z"},
+    ]})
+    assert ds.captured_at == datetime(2026, 12, 21, 10, 3, 23, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("scenario, power, expected", [
+    ("CHARGING_SCENARIO_OFF", None, Charging.ChargingState.OFF),
+    ("CHARGING_SCENARIO_IMMEDIATELY_CHARGING_ACTIVE", None, Charging.ChargingState.CHARGING),
+    ("CHARGING_SCENARIO_IMMEDIATELY_CHARGING_ACTIVE", "0.0", Charging.ChargingState.CHARGING),
+    ("CHARGING_SCENARIO_CHARGING_TO_DEPARTURE_TIME_ACTIVE", "0.0", None),
+    ("CHARGING_SCENARIO_CHARGING_TO_DEPARTURE_TIME_ACTIVE", "11.0", Charging.ChargingState.CHARGING),
+    ("CHARGING_SCENARIO_IMMEDIATELY_OPTIMISED_CHARGING_FINISHED", None, Charging.ChargingState.READY_FOR_CHARGING),
+    ("CHARGING_SCENARIO_INVALID", None, Charging.ChargingState.UNKNOWN),
+])
+def test_charging_scenario_fallback(connector, scenario, power, expected):
+    garage, _ = _v2_vehicle(connector)
+    fields = [("charging_state_report.charging_scenario", scenario)]
+    if power is not None:
+        fields.append(("battery_state_report.charge_power", power))
+    connector._map_dataset(VIN, _v2_dataset(*fields))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).charging.state.value == expected
+
+
+def test_charging_scenario_does_not_override_current_charge_state(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("charging_state_report.current_charge_state", "CHARGE_STATE_READY_FOR_CHARGING"),
+        ("charging_state_report.charging_scenario", "CHARGING_SCENARIO_IMMEDIATELY_CHARGING_ACTIVE"),
+        ("battery_state_report.charge_power", "11.0"),
+    ))
+    assert garage.get_vehicle(VIN).charging.state.value == Charging.ChargingState.READY_FOR_CHARGING
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("MAX_CHARGE_CURRENT_AC_MAXIMUM", 16.0),
+    ("MAX_CHARGE_CURRENT_MAXIMUM", 16.0),
+    ("MAX_CHARGE_CURRENT_AC_REDUCED", 6.0),
+    ("MAX_CHARGE_CURRENT_REDUCED", 6.0),
+    ("MAX_CHARGE_CURRENT_AC_INVALID", None),
+    ("MAX_CHARGE_CURRENT_AC_SOMETHING_NEW", None),
+])
+def test_max_charge_current_ac_maps_to_amperes(connector, raw, expected):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(("settings.max_charge_current_ac", raw)))  # pylint: disable=protected-access
+    attr = garage.get_vehicle(VIN).charging.settings.maximum_current
+    assert attr.value == expected
+    if expected is not None:
+        assert attr.unit == Current.A
+
+
+def test_max_charge_current_ac_helper():
+    assert _max_charge_current_ac("MAX_CHARGE_CURRENT_AC_MAXIMUM") == 16.0
+    assert _max_charge_current_ac("MAX_CHARGE_CURRENT_REDUCED") == 6.0
+    assert _max_charge_current_ac("MAX_CHARGE_CURRENT_INVALID") is None
+    assert _max_charge_current_ac(None) is None
+
+
+def test_charge_energy_reported_mode_and_timer_info(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("battery_state_report.charge_energy", "31.0"),
+        ("charging_state_report.charge_mode", "CHARGE_MODE_IMMEDIATELY_DEFAULT"),
+        ("profile_state_report.next_charging_timer_information.estimated_start_time", "2026-12-20T10:13:00Z"),
+        ("profile_state_report.next_charging_timer_information.estimated_finish_time", "2026-12-20T14:05:00Z"),
+        ("profile_state_report.next_charging_timer_information.target_reachability", "TARGET_REACHABILITY_CALCULATING"),
+    ))
+    charging = garage.get_vehicle(VIN).charging
+    assert charging.charge_energy.value == pytest.approx(31.0)
+    assert charging.charge_energy.unit == Energy.KWH
+    assert charging.charge_energy.tags == {'connector_custom'}
+    assert charging.charge_mode.value == VWEudaReportedChargeMode.IMMEDIATELY_DEFAULT
+    assert charging.charge_mode.tags == {'connector_custom'}
+    settings = charging.settings
+    assert settings.next_charging_timer_start.value == datetime(2026, 12, 20, 10, 13, tzinfo=timezone.utc)
+    assert settings.next_charging_timer_finish.value == datetime(2026, 12, 20, 14, 5, tzinfo=timezone.utc)
+    assert settings.next_charging_timer_target_reachability.value == VWEudaTargetReachability.CALCULATING
+    assert settings.next_charging_timer_start.tags == {'connector_custom'}
+
+
+def test_reported_mode_target_reachability_and_driving_mode_helpers():
+    assert _reported_charge_mode("CHARGE_MODE_EXTENDED_PROFILE") == VWEudaReportedChargeMode.EXTENDED_PROFILE
+    assert _reported_charge_mode("CHARGE_MODE_NEW") == VWEudaReportedChargeMode.UNKNOWN
+    assert _reported_charge_mode(None) is None
+    assert _target_reachability("TARGET_REACHABILITY_NOT_REACHABLE") == VWEudaTargetReachability.NOT_REACHABLE
+    assert _target_reachability("TARGET_REACHABILITY_SOMETHING") == VWEudaTargetReachability.UNKNOWN
+    assert _driving_mode("DRIVING_MODE_TYPE_EFFICENCY_MODE_1") == VWEudaDrivingMode.EFFICIENCY_MODE_1
+    assert _driving_mode("DRIVING_MODE_TYPE_STANDARD_MODE") == VWEudaDrivingMode.STANDARD_MODE
+    assert _driving_mode("DRIVING_MODE_TYPE_SOMETHING") == VWEudaDrivingMode.UNKNOWN
+
+
+def test_driving_fields_map(connector):
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("driving_mode", "DRIVING_MODE_TYPE_EFFICENCY_MODE_1"),
+        ("drivers_presence", "true"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.driving_mode.value == VWEudaDrivingMode.EFFICIENCY_MODE_1
+    assert v.driving_mode.tags == {'connector_custom'}
+    assert v.drivers_presence.value is True
+    assert v.drivers_presence.tags == {'connector_custom'}
+
+
+def test_state_from_update_reason_helper():
+    assert _state_from_update_reason("UPDATE_REASON_CLAMP15_ON") == GenericVehicle.State.IGNITION_ON
+    assert _state_from_update_reason("UPDATE_REASON_CLAMP15_OFF") == GenericVehicle.State.PARKED
+    assert _state_from_update_reason("UPDATE_REASON_CHARGING") is None
+    assert _state_from_update_reason("UPDATE_REASON_OTHER") is None
+    assert _state_from_update_reason(None) is None
+
+
+def test_update_reason_drives_vehicle_state(connector):
+    """Real ID.3 Pro S sequence: CLAMP15_OFF -> CLAMP15_ON -> CLAMP15_OFF while
+    clamp_15.value stays true throughout. update_reason must drive the state."""
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("update_reason", "UPDATE_REASON_CLAMP15_OFF"),
+        ("clamp_15.value", "true"), ("clamp_15.state", "VALID"),
+        ("car_captured_time", "2026-12-22T18:34:26Z"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.state.value == GenericVehicle.State.PARKED
+
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("update_reason", "UPDATE_REASON_CLAMP15_ON"),
+        ("clamp_15.value", "true"), ("clamp_15.state", "VALID"),
+        ("car_captured_time", "2026-12-22T18:49:25Z"),
+    ))
+    assert v.state.value == GenericVehicle.State.IGNITION_ON
+    assert v.state.last_updated == datetime(2026, 12, 22, 18, 49, 25, tzinfo=timezone.utc)
+
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("update_reason", "UPDATE_REASON_CLAMP15_OFF"),
+        ("clamp_15.value", "true"), ("clamp_15.state", "VALID"),
+        ("car_captured_time", "2026-12-22T19:06:18Z"),
+    ))
+    assert v.state.value == GenericVehicle.State.PARKED
+
+
+def test_other_update_reasons_leave_state_unchanged(connector):
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("update_reason", "UPDATE_REASON_CLAMP15_ON"),
+    ))
+    v = garage.get_vehicle(VIN)
+    assert v.state.value == GenericVehicle.State.IGNITION_ON
+    for reason in ("UPDATE_REASON_CHARGING", "UPDATE_REASON_CLIMATISATION", "UPDATE_REASON_OTHER"):
+        connector._map_dataset(VIN, _v2_dataset(("update_reason", reason)))  # pylint: disable=protected-access
+        assert v.state.value == GenericVehicle.State.IGNITION_ON
+
+
+def test_clamp_fields_do_not_drive_vehicle_state(connector):
+    """clamp_15/clamp_s/actuation stayed true during CLAMP15_OFF periods, so
+    they must not set IGNITION_ON when update_reason says otherwise/absent."""
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("clamp_15.value", "true"), ("clamp_15.state", "VALID"),
+        ("clamp_s.value", "true"), ("clamp_s.state", "VALID"),
+        ("actuation", "CLAMP_15_ON"),
+        ("update_reason", "UPDATE_REASON_OTHER"),
+    ))
+    assert garage.get_vehicle(VIN).state.value is None
+
+    # Without update_reason the movement fallback's first observation only
+    # establishes a PARKED baseline; clamp_15=true is ignored.
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("clamp_15.value", "true"), ("clamp_15.state", "VALID"),
+        ("mileage.value", "18259"),
+    ))
+    assert garage.get_vehicle(VIN).state.value == GenericVehicle.State.PARKED
+
+
+def test_movement_state_fallback_without_update_reason(connector):
+    """Without update_reason: odometer/position movement opens a trip state and
+    a stationary delivery after it closes it (ID.3 Pro S 18:38/18:53/19:09 shapes)."""
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    stationary_a = _v2_dataset(
+        ("mileage.value", "18259"),
+        ("location_valid", "true"),
+        ("location.latitude.value", "49458459"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8503146"), ("location.longitude.state", "VALID"),
+    )
+    moved_b = _v2_dataset(
+        ("mileage.value", "18263"),
+        ("location_valid", "true"),
+        ("location.latitude.value", "49453373"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8475929"), ("location.longitude.state", "VALID"),
+    )
+    stationary_b = _v2_dataset(
+        ("mileage.value", "18263"),
+        ("location_valid", "true"),
+        ("location.latitude.value", "49453373"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8475929"), ("location.longitude.state", "VALID"),
+    )
+    connector._map_dataset(VIN, stationary_a)  # pylint: disable=protected-access
+    v = garage.get_vehicle(VIN)
+    assert v.state.value == GenericVehicle.State.PARKED
+    connector._map_dataset(VIN, moved_b)  # pylint: disable=protected-access
+    assert v.state.value == GenericVehicle.State.IGNITION_ON
+    connector._map_dataset(VIN, stationary_b)  # pylint: disable=protected-access
+    assert v.state.value == GenericVehicle.State.PARKED
+
+
+def test_movement_state_fallback_position_only(connector):
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    a = _v2_dataset(
+        ("location_valid", "true"),
+        ("location.latitude.value", "49458459"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8503146"), ("location.longitude.state", "VALID"),
+    )
+    b = _v2_dataset(
+        ("location_valid", "true"),
+        ("location.latitude.value", "49453373"), ("location.latitude.state", "VALID"),
+        ("location.longitude.value", "8475929"), ("location.longitude.state", "VALID"),
+    )
+    connector._map_dataset(VIN, a)  # pylint: disable=protected-access
+    v = garage.get_vehicle(VIN)
+    assert v.state.value == GenericVehicle.State.PARKED
+    connector._map_dataset(VIN, b)  # pylint: disable=protected-access
+    assert v.state.value == GenericVehicle.State.IGNITION_ON
+
+
+EUDA_V2_LOG_FIELDS = [
+    "user_id", "trigger", "transaction_id", "timestamp", "state",
+    "slope_consumption_values.descent_slope_consumption.value_type",
+    "slope_consumption_values.descent_slope_consumption.physical_value",
+    "slope_consumption_values.ascent_slope_consumption.value_type",
+    "slope_consumption_values.ascent_slope_consumption.physical_value",
+    "setup_real_speed_ratios.speed_ratio_x4_y4.value_type",
+    "setup_real_speed_ratios.speed_ratio_x4_y4.physical_value_y",
+    "setup_real_speed_ratios.speed_ratio_x4_y4.physical_value_x",
+    "setup_real_speed_ratios.speed_ratio_x3_y3.value_type",
+    "setup_real_speed_ratios.speed_ratio_x3_y3.physical_value_y",
+    "setup_real_speed_ratios.speed_ratio_x3_y3.physical_value_x",
+    "setup_real_speed_ratios.speed_ratio_x2_y2.value_type",
+    "setup_real_speed_ratios.speed_ratio_x2_y2.physical_value_y",
+    "setup_real_speed_ratios.speed_ratio_x2_y2.physical_value_x",
+    "setup_real_speed_ratios.speed_ratio_x1_y1.value_type",
+    "settings.max_charge_current_ac", "report_type",
+    "profile_state_report.next_charging_timer_information.target_reachability",
+    "profile_state_report.next_charging_timer_information.estimated_start_time",
+    "profile_state_report.next_charging_timer_information.estimated_finish_time",
+    "profile_state_report.instrument_cluster_time", "profile_state_report.car_captured_time",
+    "phone_number_list_hash", "parking_light_right", "parking_light_left", "open", "message_id",
+    "location_valid", "location.longitude.value", "location.longitude.state",
+    "location.latitude.value", "location.latitude.state",
+    "location.heading.value", "location.heading.state",
+    "location.altitude.value", "location.altitude.state",
+    "instrument_cluster_time", "error_number", "error_description", "error_code",
+    "driving_mode", "drivers_presence",
+    "cso_v1_vehicle_tripstatistics_total_mileage_subscribe",
+    "cso_v1_drivingenvironment_outdoorTemperature_subscribe",
+    "consumption_value_type", "climatisation_settings.target_temperature",
+    "climatisation_settings.climatisation_element_settings.zone_rear_right_enabled",
+    "climatisation_settings.climatisation_element_settings.zone_rear_left_enabled",
+    "climatisation_settings.climatisation_element_settings.zone_front_right_enabled",
+    "climatisation_settings.climatisation_element_settings.zone_front_left_enabled",
+    "climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled",
+    "clamp_s.value", "clamp_s.state", "clamp_15.value", "clamp_15.state",
+    "charging_state_report.immediate_action_state", "charging_state_report.error_code",
+    "charging_state_report.charging_scenario", "charging_state_report.charge_mode",
+    "car_captured_utc_timestamp", "battery_state_report.charge_energy", "auth_level",
+    "additional_consumptions.residual_consumption",
+    "additional_consumptions.interior_climatization_consumption", "actuation",
+]
+
+
+def test_all_euda_v2_log_fields_are_known(caplog):
+    """Every field from the 2026-12-21 unmapped-sensor log is either mapped or
+    deliberately classified; none should be reported as a new unmapped sensor."""
+    data = [{"key": f"f{i}", "dataFieldName": name, "value": "1"}
+            for i, name in enumerate(EUDA_V2_LOG_FIELDS)]
+    dataset = Dataset.from_json({"vin": VIN, "Data": data})
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        Connector._detect_unmapped_fields(VIN, dataset)  # pylint: disable=protected-access
+    assert "New unmapped sensor" not in caplog.text
+    assert len(EUDA_V2_LOG_FIELDS) == 69

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import json
 import logging
+import math
 import netrc
 import os
 import threading
@@ -23,7 +24,7 @@ from enum import Enum
 
 from carconnectivity.errors import AuthenticationError, RetrievalError, TooManyRequestsError
 from carconnectivity.util import config_remove_credentials
-from carconnectivity.units import Energy, EnergyConsumption, FuelConsumption, Length, Power, Speed, Temperature
+from carconnectivity.units import Current, Energy, EnergyConsumption, FuelConsumption, Heading, LatitudeLongitude, Length, Power, Speed, Temperature
 from carconnectivity.attributes import (BooleanAttribute, DateAttribute, DurationAttribute, EnergyAttribute, EnumAttribute,
                                          FloatAttribute, LevelAttribute, TemperatureAttribute)
 from carconnectivity.climatization import Climatization
@@ -307,9 +308,10 @@ KNOWN_MAPPED_FIELDS: set[str] = {
     'settings.auto_unlock_ac',
     'setting.bcam_activation',
     'car_captured_time',
-    # Known but deliberately unmapped: why the car sent the report / chose to
-    # charge. Diagnostic only, no attribute.
+    # Why the report was sent; CLAMP15_ON / CLAMP15_OFF drive vehicle.state in
+    # _map_dataset (the other reasons leave the state untouched).
     'update_reason',
+    # Known but deliberately unmapped: why the car chose to charge (diagnostic).
     'charging_state_report.profile_charge_reason',
     # Flat-format (eGolf) fields handled in _map_dataset.
     'mileage',
@@ -374,14 +376,79 @@ KNOWN_MAPPED_FIELDS: set[str] = {
     'position_front_left_door_window_lifter', 'position_front_right_door_window_lifter',
     'position_rear_left_door_window_lifter', 'position_rear_right_door_window_lifter',
     'position_sunroof_motor_hood_1',
+    # EU Data Act 2.0.0 single-user vehicle fields.
+    # Position (mapped in _map_position; states and location_valid gate it).
+    'location_valid',
+    'location.latitude.value', 'location.latitude.state',
+    'location.longitude.value', 'location.longitude.state',
+    'location.altitude.value', 'location.altitude.state',
+    'location.heading.value', 'location.heading.state',
+    # cso_v1_* dynamic technical data campaign fields (mapped in _map_dataset).
+    'cso_v1_drivingenvironment_outdoorTemperature_subscribe',
+    'cso_v1_vehicle_tripstatistics_total_mileage_subscribe',
+    # Climatisation settings (mapped in _map_dataset / _map_electric).
+    'climatisation_settings.target_temperature',
+    'climatisation_settings.climatisation_element_settings.zone_front_left_enabled',
+    'climatisation_settings.climatisation_element_settings.zone_front_right_enabled',
+    'climatisation_settings.climatisation_element_settings.zone_rear_left_enabled',
+    'climatisation_settings.climatisation_element_settings.zone_rear_right_enabled',
+    'climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled',
+    # Charging / vehicle state (mapped in _map_dataset / _map_electric).
+    'charging_state_report.charging_scenario',
+    'charging_state_report.charge_mode',
+    'battery_state_report.charge_energy',
+    'settings.max_charge_current_ac',
+    'profile_state_report.next_charging_timer_information.estimated_start_time',
+    'profile_state_report.next_charging_timer_information.estimated_finish_time',
+    'profile_state_report.next_charging_timer_information.target_reachability',
+    # Vehicle driving state (connector attributes).
+    'driving_mode', 'drivers_presence',
+    # Capture timestamps consumed by Dataset.from_json as measurement times.
+    'car_captured_utc_timestamp',
+    'profile_state_report.car_captured_time',
+    # Known but deliberately unmapped: message / report metadata and
+    # identifiers (no vehicle meaning).
+    'user_id', 'transaction_id', 'trigger', 'timestamp', 'state', 'message_id',
+    'report_type', 'auth_level', 'phone_number_list_hash', 'consumption_value_type',
+    # Known but deliberately unmapped: diagnostic error-report fields.
+    'error_number', 'error_description', 'error_code',
+    'charging_state_report.error_code',
+    'charging_state_report.immediate_action_state',
+    # Known but deliberately unmapped: terminal/diagnostic fields. clamp_15.value
+    # and clamp_s.value stayed true (and actuation CLAMP_15_ON) across
+    # UPDATE_REASON_CLAMP15_OFF deliveries on an ID.3 Pro S, so they are not a
+    # live ignition state; update_reason drives vehicle.state instead. Also the
+    # instrument-cluster clock is not a measurement time.
+    'clamp_15.value', 'clamp_15.state', 'clamp_s.value', 'clamp_s.state', 'actuation',
+    'instrument_cluster_time', 'profile_state_report.instrument_cluster_time',
+    # Known but deliberately unmapped: plain booleans that are unreliable. HA
+    # maintainers found (vwgroup-connect-ha #2174) that an Audi Q4 sends both
+    # true while the lights are off, and every MEB sample we hold carries
+    # true/true regardless of state, so they cannot back lights[*].light_state.
+    'parking_light_left', 'parking_light_right',
+    # Known but deliberately unmapped: bare 'open' (key c0bb1348...): the data
+    # dictionary only says "Openig status" and gives it no owning component
+    # (the sunroof has its own key f5fa6f61...), so there is nothing to map it to.
+    'open',
 }
 
 # Field-name prefixes whose subtree is mapped even though the exact leaf name is
 # not pinned (e.g. energy_contents.maximal_energy_content.<leaf>, mapped by
-# prefix). Excluded from the unmapped-sensor detection like KNOWN_MAPPED_FIELDS.
+# prefix), or deliberately left unmapped with no per-leaf value to expose.
+# Excluded from the unmapped-sensor detection like KNOWN_MAPPED_FIELDS.
 KNOWN_MAPPED_PREFIXES: "Tuple[str, ...]" = (
     'energy_contents.maximal_energy_content',
     'energy_contents.current_energy_content',
+    # Technical calibration coordinates (gear/speed ratio weighting points):
+    # no vehicle-state meaning.
+    'setup_real_speed_ratios.',
+    # Slope consumption has no unit in the data dictionary; the HA integration
+    # also reports the MEB values as rough/too high. Left unmapped rather than
+    # exposing an unlabelled number.
+    'slope_consumption_values.',
+    # Additional consumption breakdown: the dictionary gives no unit, so no
+    # consumer attribute is created (see README "Not exposed").
+    'additional_consumptions.',
 )
 
 # --- datapoints identified by their portal key only ------------------------
@@ -688,6 +755,248 @@ def _light_code(value) -> "Optional[str]":
     return None
 
 
+def _measurement_valid(state) -> bool:
+    """Whether a portal ``*.state`` quality enum marks a reading as usable.
+
+    The location, clamp and measurement blocks carry a companion state enum
+    (VALID / INVALID / UNSUPPORTED / ERROR). A missing state is treated as valid
+    so fields from formats without a companion keep mapping; only EXPLICIT
+    non-VALID states suppress the reading.
+    """
+    return state is None or str(state).strip().upper() == 'VALID'
+
+
+def _coord_pair(lat_raw, lon_raw) -> "Tuple[Optional[float], Optional[float]]":
+    """Decode ``location.latitude.value`` / ``location.longitude.value`` to degrees.
+
+    The portal sends integer microdegrees on the structured MEB location block
+    (49453367 = 49.453367 deg, confirmed on an ID.7 export and by the VW 2.0.0
+    catalog which gives Latitude/Longitude the unit "microdegrees"). The scaling
+    is applied only when both leaves are whole numbers and at least one cannot
+    be decimal degrees, so a car sending plain degrees keeps working. Anything
+    out of range afterwards, or the null island (0, 0), is rejected.
+    """
+    if not _numeric(lat_raw) or not _numeric(lon_raw):
+        return None, None
+    lat, lon = float(lat_raw), float(lon_raw)
+    if (abs(lat) > 90.0 or abs(lon) > 180.0) \
+            and float(lat_raw).is_integer() and float(lon_raw).is_integer():
+        lat, lon = lat / 1_000_000.0, lon / 1_000_000.0
+    if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and not (lat == 0.0 and lon == 0.0):
+        return lat, lon
+    return None, None
+
+
+def _altitude_metres(raw) -> "Optional[float]":
+    """Decode ``location.altitude.value`` to metres.
+
+    Observed as a whole number in centimetres (14745 -> 147.45 m, consistent
+    with the reported position's elevation); a value already in metres (magnitude
+    <= 1000) is taken as-is. The catalog leaves the unit blank, so this follows
+    the observed encoding.
+    """
+    if not _numeric(raw):
+        return None
+    value = float(raw)
+    if abs(value) > 1000.0:
+        value /= 100.0
+    if -1000.0 <= value <= 10000.0:
+        return round(value, 2)
+    return None
+
+
+def _heading_degrees(raw) -> "Optional[float]":
+    """Decode ``location.heading.value`` to degrees (0..360).
+
+    Values up to 360 are already degrees; larger integers are fixed-point
+    (2452 -> 245.2 deg at 0.1 deg resolution, the common automotive compass
+    encoding; 0.01 deg also fits in the 36000 range). The catalog gives no
+    unit, so this is the inferred decoding.
+    """
+    if not _numeric(raw):
+        return None
+    value = float(raw)
+    if 0.0 <= value <= 360.0:
+        degrees = value
+    elif 0.0 <= value <= 3600.0:
+        degrees = value / 10.0
+    elif 0.0 <= value <= 36000.0:
+        degrees = value / 100.0
+    else:
+        return None
+    return round(degrees % 360.0, 1)
+
+
+def _max_charge_current_ac(raw) -> "Optional[float]":
+    """Map ``settings.max_charge_current_ac`` to amperes.
+
+    The portal sends a relative enum, not a current. Following the official
+    volkswagen connector: MAXIMUM -> 16 A, REDUCED -> 6 A; INVALID/unknown -> None.
+    Both the payload spelling (MAX_CHARGE_CURRENT_AC_*) and the data-dictionary
+    spelling (MAX_CHARGE_CURRENT_*) are accepted.
+    """
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    for prefix in ('MAX_CHARGE_CURRENT_AC_', 'MAX_CHARGE_CURRENT_'):
+        if token.startswith(prefix):
+            token = token[len(prefix):]
+            break
+    return {'MAXIMUM': 16.0, 'MAX': 16.0, 'REDUCED': 6.0}.get(token)
+
+
+class VWEudaReportedChargeMode(Enum):
+    """Active charge mode reported by ``charging_state_report.charge_mode``.
+
+    Distinct from the *selected* mode in ``settings.charge_mode_selection``
+    (VWEudaChargeMode): this is the mode the car is currently executing.
+    Connector attribute on ``charging``; no core model.
+    """
+    IMMEDIATELY_STOPPED = 'immediately_stopped'
+    IMMEDIATELY_DEFAULT = 'immediately_default'
+    IMMEDIATELY_PROFILE = 'immediately_profile'
+    EXTENDED_PROFILE = 'extended_profile'
+    EXTENDED_STOPPED = 'extended_stopped'
+    INVALID = 'invalid'
+    UNKNOWN = 'unknown reported charge mode'
+
+
+_REPORTED_CHARGE_MODE_TOKENS = {
+    'IMMEDIATELY_STOPPED': VWEudaReportedChargeMode.IMMEDIATELY_STOPPED,
+    'IMMEDIATELY_DEFAULT': VWEudaReportedChargeMode.IMMEDIATELY_DEFAULT,
+    'IMMEDIATELY_PROFILE': VWEudaReportedChargeMode.IMMEDIATELY_PROFILE,
+    'EXTENDED_PROFILE': VWEudaReportedChargeMode.EXTENDED_PROFILE,
+    'EXTENDED_STOPPED': VWEudaReportedChargeMode.EXTENDED_STOPPED,
+    'INVALID': VWEudaReportedChargeMode.INVALID,
+}
+
+
+def _reported_charge_mode(raw) -> "Optional[VWEudaReportedChargeMode]":
+    """Normalise ``charging_state_report.charge_mode`` to VWEudaReportedChargeMode."""
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    if not token:
+        return None
+    if token.startswith('CHARGE_MODE_'):
+        token = token[len('CHARGE_MODE_'):]
+    return _REPORTED_CHARGE_MODE_TOKENS.get(token, VWEudaReportedChargeMode.UNKNOWN)
+
+
+class VWEudaTargetReachability(Enum):
+    """Reachability of the next charging timer's target (connector attribute)."""
+    REACHABLE = 'reachable'
+    NOT_REACHABLE = 'not_reachable'
+    CALCULATING = 'calculating'
+    INVALID = 'invalid'
+    UNKNOWN = 'unknown target reachability'
+
+
+def _target_reachability(raw) -> "Optional[VWEudaTargetReachability]":
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    if not token:
+        return None
+    if token.startswith('TARGET_REACHABILITY_'):
+        token = token[len('TARGET_REACHABILITY_'):]
+    mapping = {
+        'REACHABLE': VWEudaTargetReachability.REACHABLE,
+        'NOT_REACHABLE': VWEudaTargetReachability.NOT_REACHABLE,
+        'CALCULATING': VWEudaTargetReachability.CALCULATING,
+        'INVALID': VWEudaTargetReachability.INVALID,
+    }
+    return mapping.get(token, VWEudaTargetReachability.UNKNOWN)
+
+
+class VWEudaDrivingMode(Enum):
+    """Driving mode reported by ``driving_mode`` (connector attribute)."""
+    CURRENT_MODE = 'current_mode'
+    EFFICIENCY_MODE_1 = 'efficiency_mode_1'
+    EFFICIENCY_MODE_2 = 'efficiency_mode_2'
+    STANDARD_MODE = 'standard_mode'
+    INVALID = 'invalid'
+    UNKNOWN = 'unknown driving mode'
+
+
+def _driving_mode(raw) -> "Optional[VWEudaDrivingMode]":
+    """Normalise the portal driving_mode enum (note the portal's EFFICENCY typo)."""
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    if not token:
+        return None
+    if token.startswith('DRIVING_MODE_TYPE_'):
+        token = token[len('DRIVING_MODE_TYPE_'):]
+    mapping = {
+        'CURRENT_MODE': VWEudaDrivingMode.CURRENT_MODE,
+        'EFFICENCY_MODE_1': VWEudaDrivingMode.EFFICIENCY_MODE_1,
+        'EFFICIENCY_MODE_1': VWEudaDrivingMode.EFFICIENCY_MODE_1,
+        'EFFICENCY_MODE_2': VWEudaDrivingMode.EFFICIENCY_MODE_2,
+        'EFFICIENCY_MODE_2': VWEudaDrivingMode.EFFICIENCY_MODE_2,
+        'STANDARD_MODE': VWEudaDrivingMode.STANDARD_MODE,
+        'INVALID': VWEudaDrivingMode.INVALID,
+    }
+    return mapping.get(token, VWEudaDrivingMode.UNKNOWN)
+
+
+def _charging_scenario_state(raw, charge_power) -> "Optional[Charging.ChargingState]":
+    """Derive a charging state from ``charging_state_report.charging_scenario``.
+
+    Used only when the explicit current_charge_state is absent. A scenario
+    ending ``_ACTIVE`` is the charging *plan* being active, which is also true
+    on an unplugged or waiting car for scheduled/optimised plans, so those only
+    count as CHARGING when live charge power proves current is flowing; the
+    immediate-charging scenario proves it on its own. ``_FINISHED`` means
+    plugged but not charging -> READY_FOR_CHARGING. ``OFF`` -> OFF.
+    """
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    if not token:
+        return None
+    if token.endswith('_ACTIVE'):
+        if token == 'CHARGING_SCENARIO_IMMEDIATELY_CHARGING_ACTIVE' \
+                or (_numeric(charge_power) and float(charge_power) > 0.0):
+            return Charging.ChargingState.CHARGING
+        return None
+    if token.endswith('_FINISHED'):
+        return Charging.ChargingState.READY_FOR_CHARGING
+    if token == 'CHARGING_SCENARIO_OFF':
+        return Charging.ChargingState.OFF
+    if token == 'CHARGING_SCENARIO_INVALID':
+        return Charging.ChargingState.UNKNOWN
+    return None
+
+
+def _state_from_update_reason(raw) -> "Optional[GenericVehicle.State]":
+    """Map the portal's ``update_reason`` event to a vehicle state.
+
+    ``UPDATE_REASON_CLAMP15_ON`` is the report sent when terminal 15 comes on
+    and ``UPDATE_REASON_CLAMP15_OFF`` when it goes off. Other reasons (charging,
+    climatisation, other) are not ignition events and return None so the state
+    is left untouched.
+    """
+    if raw is None:
+        return None
+    token = str(raw).strip().upper()
+    if token == 'UPDATE_REASON_CLAMP15_ON':
+        return GenericVehicle.State.IGNITION_ON
+    if token == 'UPDATE_REASON_CLAMP15_OFF':
+        return GenericVehicle.State.PARKED
+    return None
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in kilometres between two WGS84 coordinates."""
+    radius_km = 6371.0088
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2.0) ** 2
+    return 2.0 * radius_km * math.asin(math.sqrt(a))
+
+
 class Connector(BaseConnector):
     """Read-only connector for the Volkswagen EU Data Act portal."""
 
@@ -713,6 +1022,9 @@ class Connector(BaseConnector):
         self._bootstrapped: set[str] = set()
         # Merged dataset per VIN tracking the latest value per field across all downloaded zips.
         self._merged_datasets: Dict[str, Dataset] = {}
+        # Last odometer/position observation per VIN for the movement-based
+        # vehicle.state fallback when a dataset carries no update_reason.
+        self._trip_observations: Dict[str, tuple] = {}
         # Consecutive login failures since the last successful update (auth back-off).
         self._auth_failures: int = 0
         # Login trace last logged for a LoginFlowError (logged once per distinct trace).
@@ -1344,6 +1656,14 @@ class Connector(BaseConnector):
             if flat_mileage is not None:
                 _stamp(vehicle.odometer, value=flat_mileage, measured=captured_at, unit=Length.KM)
                 vehicle.odometer.precision = 1
+            else:
+                # EU Data Act 2.0.0 dynamic campaign topic: total traveled
+                # distance in km, a last-resort fallback when neither mileage
+                # field is delivered.
+                cso_mileage = dataset.value_of('cso_v1_vehicle_tripstatistics_total_mileage_subscribe')
+                if _numeric(cso_mileage) and cso_mileage >= 0:
+                    _stamp(vehicle.odometer, value=cso_mileage, measured=captured_at, unit=Length.KM)
+                    vehicle.odometer.precision = 1
 
         # Doors lock state
         locked = dataset.value_of('locked')
@@ -1396,6 +1716,13 @@ class Connector(BaseConnector):
                 if _numeric(celsius):
                     outside = float(celsius)
                     break
+        if outside is None:
+            # EU Data Act 2.0.0 dynamic campaign topic: outdoor temperature in
+            # Kelvin (281.15 K = 8.0 degC). Guard the plausible Kelvin range so
+            # a value already in degC is not shifted by 273.
+            kelvin = dataset.value_of('cso_v1_drivingenvironment_outdoorTemperature_subscribe')
+            if _numeric(kelvin) and 173.0 <= float(kelvin) <= 373.0:
+                outside = round(float(kelvin) - 273.15, 1)
         if outside is not None:
             _stamp(vehicle.outside_temperature, value=outside, measured=captured_at, unit=Temperature.C)
 
@@ -1432,9 +1759,7 @@ class Connector(BaseConnector):
         # climatisationSettings field for field (target temperature, zones,
         # climatisationWithoutExternalPower, climatizationAtUnlock), hence
         # climatisation_without_hv_power -> climatization_without_external_power.
-        # Flat cars (SEAT Leon) send setting_climatisation_at_unlock. The target
-        # temperature stays unmapped: the Raval sends 110 and its encoding is
-        # unknown.
+        # Flat cars (SEAT Leon) send setting_climatisation_at_unlock.
         settings = vehicle.climatization.settings
         at_unlock = dataset.value_of(
             'climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock')
@@ -1445,6 +1770,40 @@ class Connector(BaseConnector):
         without_power = dataset.value_of('climatisation_settings.climatisation_without_hv_power')
         if isinstance(without_power, bool):
             _stamp(settings.climatization_without_external_power, without_power, measured=captured_at)
+
+        # Desired cabin temperature. The portal sends the raw bus value 0..255,
+        # which VW's data dictionary defines as 10.0..35.5 degC in 0.1 degC
+        # steps (0 = LO, 255 = HI): degC = 10.0 + raw * 0.1. The Raval's 110 is
+        # 21.0 degC and the ID.'s 100 is 20.0 degC.
+        target_temp = dataset.value_of('climatisation_settings.target_temperature')
+        if _numeric(target_temp) and 0 <= target_temp <= 255:
+            _stamp(settings.target_temperature, value=round(float(target_temp) * 0.1 + 10.0, 1),
+                   measured=captured_at, unit=Temperature.C)
+
+        # Climate zones. The portal block mirrors WeConnect's climatisation
+        # zones; the core has no per-zone model (the official volkswagen
+        # connector exposes the same four as connector attributes) and derives
+        # the core seat_heating flag from them: any enabled zone -> heating.
+        zone_values = []
+        for attr_name, field in (
+                ('front_zone_left_enabled', 'climatisation_settings.climatisation_element_settings.zone_front_left_enabled'),
+                ('front_zone_right_enabled', 'climatisation_settings.climatisation_element_settings.zone_front_right_enabled'),
+                ('rear_zone_left_enabled', 'climatisation_settings.climatisation_element_settings.zone_rear_left_enabled'),
+                ('rear_zone_right_enabled', 'climatisation_settings.climatisation_element_settings.zone_rear_right_enabled')):
+            zone_value = dataset.value_of(field)
+            if isinstance(zone_value, bool):
+                _stamp(_custom_attribute(settings, attr_name, BooleanAttribute), zone_value, measured=captured_at)
+                zone_values.append(zone_value)
+        if zone_values:
+            _stamp(settings.seat_heating, value=any(zone_values), measured=captured_at)
+
+        # Mirror heating: "Window Heating, mirrors will be heated when the
+        # customer starts AC" (FoD setting). No core model, connector attribute.
+        mirror_heating = dataset.value_of(
+            'climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled')
+        if isinstance(mirror_heating, bool):
+            _stamp(_custom_attribute(settings, 'mirror_heating_enabled', BooleanAttribute),
+                   mirror_heating, measured=captured_at)
 
         # In-cabin temperature in degC (Cupra Raval, issue #70). No core model,
         # so a connector attribute next to outside_temperature. Skipped when the
@@ -1467,12 +1826,40 @@ class Connector(BaseConnector):
         # Doors, windows and lights status (applies to all vehicles).
         self._map_status(vehicle, dataset, captured_at)
 
+        # Live vehicle position (EU Data Act 2.0.0, single-user vehicles only).
+        self._map_position(vehicle, dataset, captured_at)
+
         # Parking brake (0 = released, 1 = engaged). parking_brake exists on the
         # vehicle only since the carconnectivity release that added it, so guard
         # with hasattr to stay compatible with older cores.
         parking_brake = dataset.value_of('parking_brake')
         if parking_brake in (0, 1) and hasattr(vehicle, 'parking_brake'):
             _stamp(vehicle.parking_brake, value=bool(parking_brake), measured=captured_at)
+
+        # Ignition state for trip detection. update_reason is the portal's report
+        # event and toggles with terminal 15: CLAMP15_ON -> IGNITION_ON (a trip
+        # starts), CLAMP15_OFF -> PARKED (it ends); other reasons leave the state
+        # untouched. clamp_15.value is NOT usable: on an ID.3 Pro S it stayed
+        # true (as did clamp_s and actuation CLAMP_15_ON) through deliveries
+        # whose update_reason was CLAMP15_OFF. If update_reason is absent, fall
+        # back to movement between deliveries (see _map_movement_state).
+        update_reason = dataset.value_of('update_reason')
+        reason_state = _state_from_update_reason(update_reason)
+        if reason_state is not None:
+            _stamp(vehicle.state, value=reason_state, measured=captured_at)
+        elif update_reason is None:
+            self._map_movement_state(vehicle, dataset, captured_at)
+
+        # Driving mode and driver presence (EU Data Act 2.0.0 single-user
+        # fields). No core model; connector attributes on the vehicle.
+        driving_mode = _driving_mode(dataset.value_of('driving_mode'))
+        if driving_mode is not None:
+            _stamp(_custom_attribute(vehicle, 'driving_mode', EnumAttribute, value_type=VWEudaDrivingMode),
+                   driving_mode, measured=captured_at)
+        drivers_presence = dataset.value_of('drivers_presence')
+        if isinstance(drivers_presence, bool):
+            _stamp(_custom_attribute(vehicle, 'drivers_presence', BooleanAttribute),
+                   drivers_presence, measured=captured_at)
 
         # Drive slots follow the portal's primary/secondary engines (same convention
         # as the official seatcupra connector): on a PHEV the primary engine is the
@@ -1544,6 +1931,112 @@ class Connector(BaseConnector):
         if combined is not None:
             _stamp(vehicle.drives.total_range, value=combined, measured=captured_at, unit=combined_unit)
             vehicle.drives.total_range.precision = 1
+
+    def _map_movement_state(self, vehicle: "VWEudaVehicle", dataset: Dataset,
+                            captured_at: "Optional[datetime]") -> None:
+        """Fallback vehicle.state from movement when update_reason is absent.
+
+        Compares this delivery's odometer and valid position with the previous
+        one for the vehicle: an odometer increase of >= 1 km or a position move
+        of >= 200 m means the car is in use (IGNITION_ON, so the database
+        plugin's trip agent can open a trip); no movement after IGNITION_ON
+        marks it PARKED. The first delivery only establishes a PARKED baseline
+        (the trip agent ignores the first state it sees, so it needs one before
+        a movement can start a trip).
+        """
+        odometer = dataset.freshest_max_value_of('mileage.value')
+        odometer_unit = Length.MI if resolve_distance_unit(dataset.value_of('mileage.unit')) == 'mi' else Length.KM
+        if odometer is None:
+            odometer = dataset.freshest_max_value_of('mileage')
+            odometer_unit = Length.KM
+        if odometer is None:
+            cso_mileage = dataset.value_of('cso_v1_vehicle_tripstatistics_total_mileage_subscribe')
+            if _numeric(cso_mileage) and cso_mileage >= 0:
+                odometer, odometer_unit = cso_mileage, Length.KM
+        if not _numeric(odometer):
+            odometer = None
+
+        loc_valid = dataset.value_of('location_valid')
+        lat_state_raw = dataset.value_of('location.latitude.state')
+        lon_state_raw = dataset.value_of('location.longitude.state')
+        lat_state = str(lat_state_raw).strip().upper() if lat_state_raw is not None else None
+        lon_state = str(lon_state_raw).strip().upper() if lon_state_raw is not None else None
+        lat = lon = None
+        if loc_valid is not False and _measurement_valid(lat_state) and _measurement_valid(lon_state) \
+                and (loc_valid is True or (lat_state == 'VALID' and lon_state == 'VALID')):
+            lat, lon = _coord_pair(dataset.value_of('location.latitude.value'),
+                                   dataset.value_of('location.longitude.value'))
+
+        if odometer is None and lat is None and lon is None:
+            return
+
+        previous = self._trip_observations.get(vehicle.vin)
+        if previous is None or previous[0] is not vehicle:
+            self._trip_observations[vehicle.vin] = (vehicle, odometer, odometer_unit, lat, lon)
+            if vehicle.state.value is None:
+                _stamp(vehicle.state, value=GenericVehicle.State.PARKED, measured=captured_at)
+            return
+
+        _, prev_odometer, prev_unit, prev_lat, prev_lon = previous
+        moved = False
+        if odometer is not None:
+            if prev_odometer is not None:
+                delta = float(odometer) - float(prev_odometer)
+                if odometer_unit == Length.MI:
+                    delta *= 1.609344
+                if delta >= 1.0:
+                    moved = True
+        else:
+            odometer, odometer_unit = prev_odometer, prev_unit
+        if lat is None or lon is None:
+            lat, lon = prev_lat, prev_lon
+        elif prev_lat is not None and prev_lon is not None:
+            if _haversine_km(lat, lon, prev_lat, prev_lon) >= 0.2:
+                moved = True
+        self._trip_observations[vehicle.vin] = (vehicle, odometer, odometer_unit, lat, lon)
+
+        if moved:
+            _stamp(vehicle.state, value=GenericVehicle.State.IGNITION_ON, measured=captured_at)
+        elif vehicle.state.value == GenericVehicle.State.IGNITION_ON:
+            _stamp(vehicle.state, value=GenericVehicle.State.PARKED, measured=captured_at)
+
+    def _map_position(self, vehicle: "VWEudaVehicle", dataset: Dataset,
+                      captured_at: "Optional[datetime]") -> None:
+        """Map the EU Data Act 2.0.0 ``location.*`` block onto vehicle.position.
+
+        These fields are delivered only for single-user vehicles (catalog
+        availability "Single-User Vehicle Only"). ``location_valid`` and the
+        per-axis ``*.state`` enums gate the block: a false flag or an explicit
+        INVALID axis state vetoes the pin (and the altitude/heading with it).
+        Latitude/longitude arrive as integer microdegrees, altitude in
+        centimetres and heading in 0.1 degree steps (see the decoders above).
+        """
+        loc_valid = dataset.value_of('location_valid')
+        lat_state_raw = dataset.value_of('location.latitude.state')
+        lon_state_raw = dataset.value_of('location.longitude.state')
+        lat_state = str(lat_state_raw).strip().upper() if lat_state_raw is not None else None
+        lon_state = str(lon_state_raw).strip().upper() if lon_state_raw is not None else None
+        # A false location_valid flag or any non-VALID axis state (INVALID,
+        # UNSUPPORTED, ERROR) vetoes the whole block.
+        if loc_valid is False or not _measurement_valid(lat_state) or not _measurement_valid(lon_state):
+            return
+        structured_valid = loc_valid is True or (lat_state == 'VALID' and lon_state == 'VALID')
+        lat, lon = _coord_pair(dataset.value_of('location.latitude.value'),
+                               dataset.value_of('location.longitude.value'))
+        if structured_valid and lat is not None and lon is not None:
+            _stamp(vehicle.position.latitude, value=lat, measured=captured_at, unit=LatitudeLongitude.DEGREE)
+            _stamp(vehicle.position.longitude, value=lon, measured=captured_at, unit=LatitudeLongitude.DEGREE)
+            vehicle.position.latitude.precision = 0.000001
+            vehicle.position.longitude.precision = 0.000001
+
+        if _measurement_valid(dataset.value_of('location.altitude.state')):
+            altitude = _altitude_metres(dataset.value_of('location.altitude.value'))
+            if altitude is not None:
+                _stamp(vehicle.position.altitude, value=altitude, measured=captured_at, unit=Length.M)
+        if _measurement_valid(dataset.value_of('location.heading.state')):
+            heading = _heading_degrees(dataset.value_of('location.heading.value'))
+            if heading is not None:
+                _stamp(vehicle.position.heading, value=heading, measured=captured_at, unit=Heading.DEGREE)
 
     def _map_electric(self, vehicle: VWEudaElectricVehicle, dataset: Dataset,
                       captured_at: "Optional[datetime]", drive_id: str = 'primary') -> None:
@@ -1621,6 +2114,31 @@ class Connector(BaseConnector):
         if isinstance(charge_state, str):
             _stamp(vehicle.charging.state,
                 CHARGE_STATE_MAPPING.get(charge_state, Charging.ChargingState.UNKNOWN), measured=captured_at)
+        else:
+            # Fallback when the explicit charge state is absent: the charging
+            # scenario still tells whether the car is charging, plugged and
+            # finished, or off (see _charging_scenario_state for the guards).
+            scenario_state = _charging_scenario_state(
+                dataset.value_of('charging_state_report.charging_scenario'), power)
+            if scenario_state is not None:
+                _stamp(vehicle.charging.state, value=scenario_state, measured=captured_at)
+
+        # Reported (currently active) charge mode. Distinct from the selected
+        # mode in settings.charge_mode_selection mapped below; no core model.
+        reported_mode = _reported_charge_mode(dataset.value_of('charging_state_report.charge_mode'))
+        if reported_mode is not None:
+            _stamp(_custom_attribute(vehicle.charging, 'charge_mode', EnumAttribute,
+                                     value_type=VWEudaReportedChargeMode),
+                   reported_mode, measured=captured_at)
+
+        # Energy charged in the current/most recent charging session (kWh,
+        # 0..1000; reads 0.0 when idle). Not stored energy (that is
+        # battery.energy_content) and no core attribute.
+        charge_energy = dataset.value_of('battery_state_report.charge_energy')
+        if _numeric(charge_energy) and charge_energy >= 0:
+            _stamp(_custom_attribute(vehicle.charging, 'charge_energy', EnergyAttribute,
+                                     unit=Energy.KWH, minimum=0, precision=0.1),
+                   float(charge_energy), measured=captured_at, unit=Energy.KWH)
 
         # Charge type (what the car is plugged into: AC / DC / off)
         charge_type = dataset.value_of('charging_state_report.charge_type')
@@ -1653,6 +2171,37 @@ class Connector(BaseConnector):
         auto_unlock = _auto_unlock(dataset.value_of('settings.auto_unlock_ac'))
         if auto_unlock is not None:
             _stamp(vehicle.charging.settings.auto_unlock, value=auto_unlock, measured=captured_at)
+
+        # Maximum AC charge current: the portal sends a relative enum, mapped to
+        # amperes like the official volkswagen connector (MAXIMUM 16 A, REDUCED
+        # 6 A). INVALID / unknown leaves the attribute untouched.
+        max_current = _max_charge_current_ac(dataset.value_of('settings.max_charge_current_ac'))
+        if max_current is not None:
+            vehicle.charging.settings.maximum_current.minimum = 6.0
+            vehicle.charging.settings.maximum_current.maximum = 16.0
+            vehicle.charging.settings.maximum_current.precision = 1.0
+            _stamp(vehicle.charging.settings.maximum_current, value=max_current,
+                   measured=captured_at, unit=Current.A)
+
+        # Next charging timer information (estimated start/finish of the next
+        # timer plus target reachability). No core model; connector attributes
+        # on charging.settings. The timestamps are UTC per the dictionary.
+        timer_prefix = 'profile_state_report.next_charging_timer_information.'
+        timer_start_raw = dataset.value_of(timer_prefix + 'estimated_start_time')
+        timer_start = parse_timestamp(str(timer_start_raw)) if timer_start_raw is not None else None
+        if timer_start is not None:
+            _stamp(_custom_attribute(vehicle.charging.settings, 'next_charging_timer_start', DateAttribute),
+                   timer_start, measured=captured_at)
+        timer_finish_raw = dataset.value_of(timer_prefix + 'estimated_finish_time')
+        timer_finish = parse_timestamp(str(timer_finish_raw)) if timer_finish_raw is not None else None
+        if timer_finish is not None:
+            _stamp(_custom_attribute(vehicle.charging.settings, 'next_charging_timer_finish', DateAttribute),
+                   timer_finish, measured=captured_at)
+        reachability = _target_reachability(dataset.value_of(timer_prefix + 'target_reachability'))
+        if reachability is not None:
+            _stamp(_custom_attribute(vehicle.charging.settings, 'next_charging_timer_target_reachability', EnumAttribute,
+                                     value_type=VWEudaTargetReachability),
+                   reachability, measured=captured_at)
 
         # Selected charge mode (charge_mode_selection). The dotted format carries a
         # single value; the flat/continuous format splits it into one boolean per

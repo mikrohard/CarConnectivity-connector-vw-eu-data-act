@@ -22,8 +22,10 @@ remaining access path. Its data has important limitations:
 
 - **Read-only.** No commands are possible (lock/unlock, climatization, charge start/stop, etc.).
 - **~15-minute cadence.** Data is delivered as batch datasets roughly every 15 minutes, not live.
-- **Partial data.** Some WeConnect data points are absent (e.g. GPS location; estimated range is
-  often missing). Only the data points present in a dataset are exposed.
+- **Partial data.** Some WeConnect data points are absent (estimated range is often missing).
+  GPS position and several driver/terminal fields arrive only for single-user vehicles on a
+  data request created after EU Data Act 2.0.0 (see Troubleshooting). Only the data points
+  present in a dataset are exposed.
 
 This connector authenticates against the portal (OIDC login, reusing the proven flow from the
 [homeassistant-vw-eu-data-act](https://github.com/) integration), downloads the newest dataset per
@@ -167,8 +169,14 @@ treats it as "no value".
 | EU Data Act field | CarConnectivity attribute | Notes |
 |---|---|---|
 | vehicle nickname (portal vehicle list) | `vehicle.name` | without a nickname: brand plus the last 6 VIN characters (e.g. `Cupra 012345`), so Home Assistant does not name the device after the MQTT integration |
-| `mileage.value` / `mileage` | `vehicle.odometer` | unit from `mileage.unit` |
-| `outside_temperature` / `outdoor_temperature` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C and only used when the former is absent |
+| `mileage.value` / `mileage` / `cso_v1_vehicle_tripstatistics_total_mileage_subscribe` | `vehicle.odometer` | unit from `mileage.unit`; the `cso_v1_*` total mileage (km) is a last-resort fallback |
+| `outside_temperature` / `outdoor_temperature` / `cso_v1_drivingenvironment_outdoorTemperature_subscribe` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C; the `cso_v1_*` topic is Kelvin → °C; each is only used when the previous is absent |
+| `location.latitude.value` / `location.longitude.value` | `vehicle.position.latitude` / `longitude` (°) | EU Data Act 2.0.0 single-user vehicles only. Integer microdegrees ÷ 1,000,000 (e.g. 49453367 → 49.453367); gated on `location_valid` and the axis `.state` being VALID; `(0, 0)` rejected. Plain decimal degrees are passed through |
+| `location.altitude.value` | `vehicle.position.altitude` (m) | single-user only. Whole-number centimetres ÷ 100 (14745 → 147.45 m); magnitude ≤ 1000 taken as metres. Gated on its `.state`; the catalog leaves the unit blank, so this follows the observed encoding |
+| `location.heading.value` | `vehicle.position.heading` (°) | single-user only. 0..360 taken as degrees, larger values fixed-point (0.1°: 2452 → 245.2°; 0.01° also accepted). Gated on its `.state`; inferred encoding (catalog unit blank) |
+| `update_reason` | `vehicle.state` | `UPDATE_REASON_CLAMP15_ON` → `IGNITION_ON`, `UPDATE_REASON_CLAMP15_OFF` → `PARKED`; other reasons (charging, climatisation, other) leave the state untouched. `clamp_15.value` is *not* used: on an ID.3 Pro S it (and `clamp_s.value`, `actuation`) stayed `true`/`CLAMP_15_ON` through `CLAMP15_OFF` deliveries. Without `update_reason`, a movement fallback compares consecutive deliveries: odometer +1 km or position move ≥ 200 m → `IGNITION_ON`, no movement after that → `PARKED` (first delivery only sets a `PARKED` baseline) |
+| `driving_mode` | `vehicle.driving_mode` | connector attribute (tag `connector_custom`), no core model; `STANDARD_MODE` / `EFFICENCY_MODE_1|2` / `CURRENT_MODE` |
+| `drivers_presence` | `vehicle.drivers_presence` | connector attribute (tag `connector_custom`), no core model |
 | `boardnetBatteryVoltageIndication` | `vehicle.battery_12v_voltage` | 12 V battery voltage in volts (no unit attached: the core has none for voltage); connector attribute (tag `connector_custom`), not in the core model |
 | `locked` / `lock_state` | `vehicle.doors.lock_state` | when every side door reporting a `locked_state_*` is newer than `lock_state`, the doors decide (locked if all are locked) |
 | `in_cabin_temperature.temperature` | `vehicle.inside_temperature` (°C) | skipped unless `in_cabin_temperature.measurement_state` is valid or absent; connector attribute (tag `connector_custom`), not in the core model |
@@ -190,7 +198,10 @@ treats it as "no value".
 | `maintenance_interval_distance_until_*` | `maintenance.*_due_after` (km) | |
 | `remaining_climatisation_time` | `climatization.estimated_date_reached` | minutes (flat). The dotted `remaining_climate_time` is left unmapped: the data dictionary defines it as how long the AC runs once started, not a countdown |
 | `climatisation_settings.climatisation_element_settings.is_climatisation_at_unlock` / `setting_climatisation_at_unlock` | `climatization.settings.climatization_at_unlock` | read-only |
-| `climatisation_settings.climatisation_without_hv_power` | `climatization.settings.climatization_without_external_power` | read-only. `climatisation_settings.target_temperature` stays unmapped: its encoding is unknown (a Cupra Raval sends `110`) |
+| `climatisation_settings.climatisation_without_hv_power` | `climatization.settings.climatization_without_external_power` | read-only |
+| `climatisation_settings.target_temperature` | `climatization.settings.target_temperature` (°C) | raw bus value 0..255 → 10.0 + raw × 0.1 °C (100 → 20.0 °C, the Raval's 110 → 21.0 °C); values outside 0..255 ignored |
+| `climatisation_settings.climatisation_element_settings.zone_front_left_enabled` / `zone_front_right_enabled` / `zone_rear_left_enabled` / `zone_rear_right_enabled` | `climatization.settings.front_zone_left_enabled` / `front_zone_right_enabled` / `rear_zone_left_enabled` / `rear_zone_right_enabled` + `climatization.settings.seat_heating` | the four zone flags are connector attributes (tag `connector_custom`, same names as the official volkswagen connector); the core `seat_heating` flag is true when any zone is enabled |
+| `climatisation_settings.climatisation_element_settings.is_mirror_heating_enabled` | `climatization.settings.mirror_heating_enabled` | connector attribute (tag `connector_custom`): mirrors are heated when AC starts |
 | `climatisation_state` | `climatization.state` | `off`, `heating` (also `heatingAuxiliary`), `cooling`, `ventilation`, `invalid`, flat or as MEB enum labels (`CLIMATISATION_STATE_OFF`); any other value reads as unknown |
 
 ### Electric drive (`secondary` on PHEV, `primary` on EV)
@@ -224,11 +235,17 @@ reading is missing.
 |---|---|---|
 | `battery_state_report.charge_power` | `charging.power` (kW) | |
 | `charging_state_report.current_charge_state` / `charging_state` | `charging.state` | flat labels such as `chargingHvBattery`, `conservationCharging`, `completed` translated |
+| `charging_state_report.charging_scenario` | `charging.state` | fallback only when `current_charge_state` is absent: `IMMEDIATELY_CHARGING_ACTIVE` → charging; other `*_ACTIVE` plans only when charge power > 0; `*_FINISHED` → ready for charging; `OFF` → off |
+| `charging_state_report.charge_mode` | `charging.charge_mode` | the currently active charge mode (connector attribute, tag `connector_custom`), distinct from the selected mode in `charging.settings.charge_mode` |
+| `battery_state_report.charge_energy` | `charging.charge_energy` (kWh) | energy charged in the current/last charging session (0..1000, 0 when idle); connector attribute (tag `connector_custom`) |
 | `charging_state_report.charge_type` / `charging_mode` | `charging.type` (AC / DC / off) | |
 | `battery_state_report.charge_rate` (+ unit) | `charging.rate` (km/h or mph) | |
 | `…remaining_charging_time_complete` / `remaining_charging_time` | `charging.estimated_date_reached` | |
 | `settings.target_soc` | `charging.settings.target_level` (%) | |
 | `settings.auto_unlock_ac` | `charging.settings.auto_unlock` | on for `PERMANENT` and `ONCE`, off for `OFF` |
+| `settings.max_charge_current_ac` | `charging.settings.maximum_current` (A) | relative enum mapped like the official volkswagen connector: `MAXIMUM` → 16 A, `REDUCED` → 6 A; `INVALID` ignored |
+| `profile_state_report.next_charging_timer_information.estimated_start_time` / `estimated_finish_time` | `charging.settings.next_charging_timer_start` / `next_charging_timer_finish` | connector attributes (tag `connector_custom`), UTC timestamps |
+| `profile_state_report.next_charging_timer_information.target_reachability` | `charging.settings.next_charging_timer_target_reachability` | connector attribute (tag `connector_custom`): reachable / not_reachable / calculating / invalid |
 | `setting.bcam_activation` | `charging.settings.battery_care_mode` | connector attribute (tag `connector_custom`), not in the core model |
 | `battery_care_mode.charge_bcam_threshold` | `charging.settings.battery_care_target_level` (%) | charge limit while battery care is on; connector attribute (tag `connector_custom`), not in the core model |
 | `plug_state` | `charging.connector.connection_state` | |
@@ -256,9 +273,28 @@ These portal fields have **no native CarConnectivity model**, so they are left a
 - **Raw HV SoC** (`hv_soc`) — the displayed SoC is already mapped to `drive.level`.
 - **Diagnostics / triggers** (`echo`, `trueness`, `charging_state_error_code`,
   `window_heating_error_code`, `charging_reason_trigger`, `led_state` / `led_color`, `cng_gas_level`,
-  `fuel_level__accuracy`, `update_reason`, `charging_state_report.profile_charge_reason`, …).
+  `fuel_level__accuracy`, `charging_state_report.profile_charge_reason`, …).
+- **Terminal/diagnostic booleans** (`clamp_15.value` / `clamp_15.state`, `clamp_s.value` /
+  `clamp_s.state`, `actuation`) — these stayed `true`/`CLAMP_15_ON` through `CLAMP15_OFF`
+  deliveries on an ID.3 Pro S, so they are not used as a live ignition state.
+  `update_reason` drives `vehicle.state` instead (see Vehicle table).
 - **Climate and residual consumption** (`additional_consumptions.*`) — the data dictionary gives no
   unit, so any unit shown would be a guess.
+- **Slope consumption** (`slope_consumption_values.*`) — no unit in the dictionary either, and the
+  values are a rough vehicle estimate; left unmapped rather than showing an unlabelled number.
+- **Speed-ratio calibration** (`setup_real_speed_ratios.*`) — technical weighting coordinates, not
+  vehicle state.
+- **Parking-light booleans** (`parking_light_left` / `parking_light_right`) — unreliable plain
+  booleans: every MEB sample carries `true`/`true` regardless of state, and the HA integration team
+  found an Audi Q4 sending `true` with the lights off, so they are not mapped to `lights`.
+- **Bare `open`** (`c0bb1348…`) — the dictionary only says "Openig status" with no owning component
+  (the sunroof has its own key), so there is nothing safe to map it to.
+- **Report metadata / diagnostics** (`user_id`, `transaction_id`, `trigger`, `timestamp`, `state`,
+  `message_id`, `report_type`, `auth_level`, `phone_number_list_hash`, `error_*`,
+  `charging_state_report.error_code`, `charging_state_report.immediate_action_state`,
+  `instrument_cluster_time`, `consumption_value_type`, `clamp_s.*`, `location_valid` and the
+  `location.*.state` / `*.value_type` companions) — identifiers, quality flags or diagnostics, no
+  vehicle attribute.
 
 ## Troubleshooting
 
