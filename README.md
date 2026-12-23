@@ -324,6 +324,19 @@ Exports from before and after EU Data Act 2.0.0 are kept side by side, so both s
 | `id4_location_sample_dataset.json` | VW ID.4 (2023) | structured | 2.0.0, single user | position |
 | `leon_ehybrid_location_sample_dataset.json` | SEAT Leon e-HYBRID | flat | 2.0.0, single user | parking position, `clampstate` |
 
+Each "unmapped sensor" log entry quotes VW's
+[Continuous Vehicle Data Catalog](https://vwgroupdatahuborg.github.io/EUDA/vehicle-data-catalog/continuous/)
+when it knows the field: its name, unit, description and whether VW delivers it to single-user
+vehicles only. For example:
+
+```
+New unmapped sensor for VSSZZZ...: field=bem_level value=0 - VW catalog: "BEM Level" (%): BEM (Battery Energy Management) Level for auxiliary battery
+```
+
+The connector ships a compact copy of the catalog (`data_catalog.json`). To refresh it after VW
+publishes a new version, run `python tools/update_data_catalog.py` (it reads the catalog from the
+EUDA repository, or from a local file given as argument).
+
 ## Troubleshooting
 
 ### Login failures
@@ -354,6 +367,9 @@ and no additional users (529 of the 1,569 data points in VW's
 such as GPS position and speed). Existing data requests do not get it: end the continuous data
 request on the portal and create a new one. The connector picks up the new request's
 identifier on its own; new fields show up in the log as unmapped sensors until they are mapped.
+At startup the connector also logs how many of the vehicle's data points VW delivers to
+single-user vehicles only (`Vehicle … receives N data point(s) that VW delivers to single-user
+vehicles only: …`), so you can check that the new request carries them.
 
 ## License
 

@@ -1089,6 +1089,107 @@ def test_unmapped_field_detection(caplog):
     assert "some_new_sensor" in caplog.text
 
 
+# --- VW's Continuous Vehicle Data Catalog (EU Data Act 2.0.0) ----------------
+
+HV_SOC_KEY = "f89ed652-d104-3fa6-b7e2-ab7543309e7b"          # hv_soc, issue #74
+CURRENT_SOC_KEY = "0a18a053-b4b0-3db1-be44-a6c5dba629b1"     # single-user vehicles only
+OUTSIDE_TEMPERATURE_KEY = "6810b781-e54a-35e8-af98-fcdefb54bac6"
+
+
+def test_shipped_catalog_matches_vw_2_0_0():
+    """The shipped copy of VW's catalog: version 2.0.0, 1,569 data points of
+    which 529 for single-user vehicles only, looked up by the dataset key."""
+    from carconnectivity_connectors.vw_eu_data_act import catalog  # pylint: disable=import-outside-toplevel
+    points = catalog._load()  # pylint: disable=protected-access
+    assert catalog.catalog_version() == "2.0.0"
+    assert len(points) == 1569
+    assert sum(1 for entry in points.values() if entry.single_user) == 529
+    hv_soc = catalog.lookup(HV_SOC_KEY)
+    assert (hv_soc.name, hv_soc.unit, hv_soc.datatype, hv_soc.single_user) == ("HV SOC", "%", "int", False)
+    assert catalog.lookup(CURRENT_SOC_KEY).single_user
+    assert catalog.lookup("not-a-key") is None and catalog.lookup(None) is None
+
+
+def test_catalog_entry_summary_is_one_short_line():
+    from carconnectivity_connectors.vw_eu_data_act.catalog import (  # pylint: disable=import-outside-toplevel
+        MAX_DESCRIPTION, CatalogEntry, lookup)
+    assert lookup(OUTSIDE_TEMPERATURE_KEY).summary() == \
+        '"Outside temperature" (dK): Temperature outside the vehicle in deci-Kelvin'
+    assert "[single-user vehicles only]" in lookup(CURRENT_SOC_KEY).summary()
+    long_entry = CatalogEntry("X", "", "int", False, "word " * 100)
+    summary = long_entry.summary()
+    assert "\n" not in summary and summary.endswith("...")
+    assert len(summary) <= len('"X": ') + MAX_DESCRIPTION
+
+
+def test_unmapped_field_quotes_the_vw_catalog(caplog):
+    """An unmapped field whose key VW's catalog knows is logged with its
+    official name, unit and description, so a report needs no guessing."""
+    ds = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": HV_SOC_KEY, "dataFieldName": "hv_soc", "value": "85"},
+        {"key": "k1", "dataFieldName": "some_new_sensor", "value": "42"},
+    ]})
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        Connector._detect_unmapped_fields(VIN, ds)  # pylint: disable=protected-access
+    lines = [record.getMessage() for record in caplog.records]
+    assert any(line.startswith(f"New unmapped sensor for {VIN}: field=hv_soc value=85 - VW catalog: \"HV SOC\" (%)")
+               for line in lines)
+    assert f"New unmapped sensor for {VIN}: field=some_new_sensor value=42" in lines
+
+
+def test_single_user_fields_are_counted(caplog):
+    """EU Data Act 2.0.0: the bootstrap says how many delivered fields VW
+    reserves for single-user vehicles, and says nothing when there are none."""
+    with_single_user = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": CURRENT_SOC_KEY, "dataFieldName": "current_soc", "value": "57"},
+        {"key": HV_SOC_KEY, "dataFieldName": "hv_soc", "value": "60"},
+    ]})
+    without = Dataset.from_json({"vin": VIN, "Data": [
+        {"key": HV_SOC_KEY, "dataFieldName": "hv_soc", "value": "60"}]})
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        Connector._log_single_user_fields(VIN, without)  # pylint: disable=protected-access
+        assert "single-user" not in caplog.text
+        Connector._log_single_user_fields(VIN, with_single_user)  # pylint: disable=protected-access
+    assert f"Vehicle {VIN} receives 1 data point(s) that VW delivers to single-user vehicles only: current_soc" \
+        in caplog.text
+
+
+def test_missing_catalog_only_drops_the_descriptions(monkeypatch, caplog):
+    """Without a readable catalog copy every lookup is empty and the unmapped
+    sensor line keeps its former shape."""
+    from carconnectivity_connectors.vw_eu_data_act import catalog  # pylint: disable=import-outside-toplevel
+    monkeypatch.setattr(catalog, "_points", None)
+    monkeypatch.setattr(catalog, "CATALOG_FILE", "missing_catalog.json")
+    assert catalog.lookup(HV_SOC_KEY) is None
+    ds = Dataset.from_json({"vin": VIN, "Data": [{"key": HV_SOC_KEY, "dataFieldName": "hv_soc", "value": "85"}]})
+    with caplog.at_level(logging.INFO, logger="carconnectivity.connectors.vw_eu_data_act"):
+        Connector._detect_unmapped_fields(VIN, ds)  # pylint: disable=protected-access
+    assert f"New unmapped sensor for {VIN}: field=hv_soc value=85" in [r.getMessage() for r in caplog.records]
+    monkeypatch.setattr(catalog, "_points", None)  # reload the real copy for later tests
+
+
+def test_catalog_tool_compacts_vw_json():
+    """tools/update_data_catalog.py keeps key, name, unit (VW's "no unit"
+    placeholders dropped), type, single-user flag and description."""
+    import importlib.util  # pylint: disable=import-outside-toplevel
+    path = os.path.join(os.path.dirname(__file__), "..", "tools", "update_data_catalog.py")
+    spec = importlib.util.spec_from_file_location("update_data_catalog", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    table = tool.compact({"catalogVersion": "9.9.9", "dataCategory": "continuous", "sourceFile": "x.csv",
+                          "dataPoints": [
+                              {"key": "b", "name": "B", "unit": "'-", "datatype": "String",
+                               "availability": "Independent of User Configuration", "description": " a\n b "},
+                              {"key": "a", "name": "A", "unit": "km", "datatype": "int",
+                               "availability": "Single-User Vehicle Only", "description": "d"}]})
+    assert table["catalogVersion"] == "9.9.9"
+    assert list(table["points"]) == ["a", "b"]
+    assert table["points"]["a"] == ["A", "km", "int", 1, "d"]
+    assert table["points"]["b"] == ["B", "", "String", 0, "a b"]
+    with pytest.raises(ValueError, match="duplicate key"):
+        tool.compact({"dataPoints": [{"key": "a"}, {"key": "a"}]})
+
+
 def test_bootstrap_skips_already_bootstrapped(connector):
     garage = connector.car_connectivity.garage
     vehicle = VWEudaVehicle(vin=VIN, garage=garage, managing_connector=connector)

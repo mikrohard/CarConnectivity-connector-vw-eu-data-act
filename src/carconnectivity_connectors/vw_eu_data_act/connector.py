@@ -53,6 +53,7 @@ from carconnectivity_connectors.vw_eu_data_act.dataset import (
     Dataset, decikelvin_to_celsius, parse_timestamp, resolve_charge_rate_unit, resolve_distance_unit,
 )
 from carconnectivity_connectors.vw_eu_data_act.brands import resolve_brand
+from carconnectivity_connectors.vw_eu_data_act.catalog import lookup as catalog_lookup
 from carconnectivity_connectors.vw_eu_data_act.vehicle import (
     VWEudaCombustionVehicle, VWEudaElectricVehicle, VWEudaHybridVehicle, VWEudaVehicle,
 )
@@ -1622,6 +1623,7 @@ class Connector(BaseConnector):
         self._merged_datasets[vin] = merged
         self._observed_fields[vin] = set(merged.field_names)
         self._detect_unmapped_fields(vin, merged)
+        self._log_single_user_fields(vin, merged)
         self._map_dataset(vin, merged, _created_on(listing[-1]) if listing else None)
         self._bootstrapped.add(vin)
         LOG.info('Bootstrapped vehicle %s: merged %d datasets, %d unique fields',
@@ -1629,13 +1631,37 @@ class Connector(BaseConnector):
 
     @staticmethod
     def _detect_unmapped_fields(vin: str, dataset: Dataset) -> None:
-        """Log any field names in the dataset that are not yet mapped to CarConnectivity."""
+        """Log any field names in the dataset that are not yet mapped to CarConnectivity.
+
+        When VW's data catalog knows the field's key, the line also quotes its
+        official name, unit and description, and whether VW delivers it to
+        single-user vehicles only, so a report needs no guessing.
+        """
         unmapped = {f for f in dataset.field_names
                     if f not in KNOWN_MAPPED_FIELDS and not f.startswith(KNOWN_MAPPED_PREFIXES)}
         for field in sorted(unmapped):
             dp = dataset.by_field(field)
             raw = dp.raw_value if dp else '?'
-            LOG.info('New unmapped sensor for %s: field=%s value=%s', vin, field, raw)
+            entry = catalog_lookup(dp.key) if dp else None
+            if entry is None:
+                LOG.info('New unmapped sensor for %s: field=%s value=%s', vin, field, raw)
+            else:
+                LOG.info('New unmapped sensor for %s: field=%s value=%s - VW catalog: %s',
+                         vin, field, raw, entry.summary())
+
+    @staticmethod
+    def _log_single_user_fields(vin: str, dataset: Dataset) -> None:
+        """Log how many delivered fields VW reserves for single-user vehicles.
+
+        EU Data Act 2.0.0 delivers more continuous data to vehicles with one
+        main user and no additional users, on a data request created after
+        the release. This line shows whether a vehicle already gets them.
+        """
+        single_user = sorted({dp.field_name for dp in dataset.points.values()
+                              if (entry := catalog_lookup(dp.key)) is not None and entry.single_user})
+        if single_user:
+            LOG.info('Vehicle %s receives %d data point(s) that VW delivers to single-user vehicles only: %s',
+                     vin, len(single_user), ', '.join(single_user))
 
     # -- mapping -----------------------------------------------------------
 

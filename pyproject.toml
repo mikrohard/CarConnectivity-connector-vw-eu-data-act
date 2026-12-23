@@ -42,6 +42,10 @@ Issues = "https://github.com/mikrohard/CarConnectivity-connector-vw-eu-data-act/
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# Compact copy of VW's Continuous Vehicle Data Catalog (tools/update_data_catalog.py).
+"carconnectivity_connectors.vw_eu_data_act" = ["data_catalog.json"]
+
 [tool.setuptools_scm]
 write_to = "src/carconnectivity_connectors/vw_eu_data_act/_version.py"
 
