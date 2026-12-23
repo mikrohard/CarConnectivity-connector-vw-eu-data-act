@@ -3,14 +3,14 @@
 Volkswagen blocked WeConnect API access for 3rd-party integrations. The EU Data
 Act portal is the remaining personal-use access path. It delivers a batch
 dataset roughly every 15 minutes, is strictly read-only (no commands), and
-omits some data points (e.g. GPS location). This connector authenticates
-against the portal, downloads the newest dataset per vehicle, and maps the
-available data points onto native CarConnectivity attributes as read-only
-values.
+omits some data points (the GPS position only comes for single-user vehicles,
+since EU Data Act 2.0.0). This connector authenticates against the portal,
+downloads the newest dataset per vehicle, and maps the available data points
+onto native CarConnectivity attributes as read-only values.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import NamedTuple, TYPE_CHECKING
 
 import json
 import logging
@@ -26,7 +26,8 @@ from carconnectivity.errors import AuthenticationError, RetrievalError, TooManyR
 from carconnectivity.util import config_remove_credentials
 from carconnectivity.units import Current, Energy, EnergyConsumption, FuelConsumption, Heading, LatitudeLongitude, Length, Power, Speed, Temperature
 from carconnectivity.attributes import (BooleanAttribute, DateAttribute, DurationAttribute, EnergyAttribute, EnumAttribute,
-                                         FloatAttribute, LevelAttribute, TemperatureAttribute)
+                                         FloatAttribute, LevelAttribute, RangeAttribute, TemperatureAttribute)
+from carconnectivity.position import Position
 from carconnectivity.climatization import Climatization
 from carconnectivity.vehicle import GenericVehicle, ElectricVehicle, CombustionVehicle
 from carconnectivity.drive import CombustionDrive, DieselDrive, ElectricDrive, GenericDrive
@@ -383,6 +384,9 @@ KNOWN_MAPPED_FIELDS: set[str] = {
     'location.longitude.value', 'location.longitude.state',
     'location.altitude.value', 'location.altitude.state',
     'location.heading.value', 'location.heading.state',
+    # Flat parking position and ignition state (SEAT / CUPRA; see
+    # POSITION_SOURCES and _state_from_clampstate).
+    'latitude', 'longitude', 'altitude', 'direction', 'precision', 'parking_time', 'clampstate',
     # cso_v1_* dynamic technical data campaign fields (mapped in _map_dataset).
     'cso_v1_drivingenvironment_outdoorTemperature_subscribe',
     'cso_v1_vehicle_tripstatistics_total_mileage_subscribe',
@@ -766,65 +770,127 @@ def _measurement_valid(state) -> bool:
     return state is None or str(state).strip().upper() == 'VALID'
 
 
-def _coord_pair(lat_raw, lon_raw) -> "Tuple[Optional[float], Optional[float]]":
-    """Decode ``location.latitude.value`` / ``location.longitude.value`` to degrees.
+class _PositionSource(NamedTuple):
+    """Fields carrying the vehicle position in one delivery format.
 
-    The portal sends integer microdegrees on the structured MEB location block
-    (49453367 = 49.453367 deg, confirmed on an ID.7 export and by the VW 2.0.0
-    catalog which gives Latitude/Longitude the unit "microdegrees"). The scaling
-    is applied only when both leaves are whole numbers and at least one cannot
-    be decimal degrees, so a car sending plain degrees keeps working. Anything
-    out of range afterwards, or the null island (0, 0), is rejected.
+    Every field has ONE fixed scale: the value is never used to guess its own
+    unit, because any guess misreads a whole range (a car near sea level, a
+    heading close to north). Optional fields are None when the format has none.
     """
+    latitude: str
+    longitude: str
+    altitude: str
+    altitude_scale: float
+    heading: str
+    heading_scale: float
+    # Fields only one format has: the position's accuracy in metres and the
+    # time the car was parked there; position_type says what the position is.
+    accuracy: "Optional[str]" = None
+    parked_since: "Optional[str]" = None
+    position_type: "Optional[Position.PositionType]" = None
+    # Gates (structured format only): a validity flag and per-axis *.state enums.
+    valid_flag: "Optional[str]" = None
+    latitude_state: "Optional[str]" = None
+    longitude_state: "Optional[str]" = None
+    altitude_state: "Optional[str]" = None
+    heading_state: "Optional[str]" = None
+
+
+# Position sources in order of preference. Both carry the coordinates as
+# integer microdegrees.
+POSITION_SOURCES: "Tuple[_PositionSource, ...]" = (
+    # Structured location block (ID. family). The catalog gives these fields no
+    # unit; the scales come from real exports: altitude in centimetres (ID.3
+    # 14478 and ID.4 24921, i.e. GPS heights of 145 m and 249 m where the
+    # ground is ~100 m and ~200 m, the GPS ellipsoid lying ~48 m above sea
+    # level in Germany), heading in 0.1 degree (ID.3 511, ID.4 881: plain
+    # degrees cannot exceed 360). location_valid and the axis states gate it.
+    _PositionSource(
+        latitude='location.latitude.value', longitude='location.longitude.value',
+        altitude='location.altitude.value', altitude_scale=0.01,
+        heading='location.heading.value', heading_scale=0.1,
+        valid_flag='location_valid',
+        latitude_state='location.latitude.state', longitude_state='location.longitude.state',
+        altitude_state='location.altitude.state', heading_state='location.heading.state'),
+    # Flat parking position (SEAT / CUPRA, catalog cluster "Parking Data").
+    # Units from VW's catalog: Latitude and Longitude "microdegrees", Altitude
+    # "m", Direction "degrees, 0 is North" (a Leon parked facing slightly east
+    # of north sends 3), Precision "Deviation of the position in meter".
+    _PositionSource(
+        latitude='latitude', longitude='longitude',
+        altitude='altitude', altitude_scale=1.0,
+        heading='direction', heading_scale=1.0,
+        accuracy='precision', parked_since='parking_time',
+        position_type=Position.PositionType.PARKING),
+)
+COORDINATE_SCALE = 1e-6
+
+
+class _Position(NamedTuple):
+    latitude: float
+    longitude: float
+    altitude: "Optional[float]"
+    heading: "Optional[float]"
+    accuracy: "Optional[float]"
+    parked_since: "Optional[datetime]"
+    position_type: "Optional[Position.PositionType]"
+
+
+def _state_token(dataset: Dataset, field: "Optional[str]") -> "Optional[str]":
+    raw = dataset.value_of(field) if field else None
+    return str(raw).strip().upper() if raw is not None else None
+
+
+def _coordinates(lat_raw, lon_raw) -> "Tuple[Optional[float], Optional[float]]":
+    """Microdegrees to degrees; out of range or the null island (0, 0) -> None."""
     if not _numeric(lat_raw) or not _numeric(lon_raw):
         return None, None
-    lat, lon = float(lat_raw), float(lon_raw)
-    if (abs(lat) > 90.0 or abs(lon) > 180.0) \
-            and float(lat_raw).is_integer() and float(lon_raw).is_integer():
-        lat, lon = lat / 1_000_000.0, lon / 1_000_000.0
+    lat, lon = float(lat_raw) * COORDINATE_SCALE, float(lon_raw) * COORDINATE_SCALE
     if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and not (lat == 0.0 and lon == 0.0):
-        return lat, lon
+        return round(lat, 6), round(lon, 6)
     return None, None
 
 
-def _altitude_metres(raw) -> "Optional[float]":
-    """Decode ``location.altitude.value`` to metres.
-
-    Observed as a whole number in centimetres (14745 -> 147.45 m, consistent
-    with the reported position's elevation); a value already in metres (magnitude
-    <= 1000) is taken as-is. The catalog leaves the unit blank, so this follows
-    the observed encoding.
-    """
-    if not _numeric(raw):
+def _scaled(dataset: Dataset, field: str, scale: float, state_field: "Optional[str]",
+            low: float, high: float) -> "Optional[float]":
+    """A field's value times its fixed scale, if its state allows it and it is in range."""
+    raw = dataset.value_of(field)
+    if not _numeric(raw) or not _measurement_valid(_state_token(dataset, state_field)):
         return None
-    value = float(raw)
-    if abs(value) > 1000.0:
-        value /= 100.0
-    if -1000.0 <= value <= 10000.0:
-        return round(value, 2)
+    value = float(raw) * scale
+    return round(value, 2) if low <= value <= high else None
+
+
+def _read_position(dataset: Dataset) -> "Optional[_Position]":
+    """The vehicle position from the first source the dataset carries.
+
+    In the structured format a false location_valid or a non-VALID axis state
+    vetoes the block, and one of them must positively confirm it. Altitude and
+    heading are only read along with valid coordinates.
+    """
+    for source in POSITION_SOURCES:
+        lat_raw, lon_raw = dataset.value_of(source.latitude), dataset.value_of(source.longitude)
+        if lat_raw is None and lon_raw is None:
+            continue
+        if source.valid_flag is not None:
+            flag = dataset.value_of(source.valid_flag)
+            axes = (_state_token(dataset, source.latitude_state), _state_token(dataset, source.longitude_state))
+            if flag is False or not all(_measurement_valid(state) for state in axes):
+                continue
+            if flag is not True and axes != ('VALID', 'VALID'):
+                continue
+        lat, lon = _coordinates(lat_raw, lon_raw)
+        if lat is None or lon is None:
+            continue
+        altitude = _scaled(dataset, source.altitude, source.altitude_scale, source.altitude_state,
+                           -500.0, 9000.0)
+        heading = _scaled(dataset, source.heading, source.heading_scale, source.heading_state, 0.0, 360.0)
+        accuracy = _scaled(dataset, source.accuracy, 1.0, None, 0.0, 100000.0) if source.accuracy else None
+        parked_raw = dataset.value_of(source.parked_since) if source.parked_since else None
+        parked_since = parse_timestamp(str(parked_raw)) if parked_raw is not None else None
+        return _Position(lat, lon, altitude, None if heading is None else round(heading % 360.0, 1),
+                         accuracy, parked_since, source.position_type)
     return None
-
-
-def _heading_degrees(raw) -> "Optional[float]":
-    """Decode ``location.heading.value`` to degrees (0..360).
-
-    Values up to 360 are already degrees; larger integers are fixed-point
-    (2452 -> 245.2 deg at 0.1 deg resolution, the common automotive compass
-    encoding; 0.01 deg also fits in the 36000 range). The catalog gives no
-    unit, so this is the inferred decoding.
-    """
-    if not _numeric(raw):
-        return None
-    value = float(raw)
-    if 0.0 <= value <= 360.0:
-        degrees = value
-    elif 0.0 <= value <= 3600.0:
-        degrees = value / 10.0
-    elif 0.0 <= value <= 36000.0:
-        degrees = value / 100.0
-    else:
-        return None
-    return round(degrees % 360.0, 1)
 
 
 def _max_charge_current_ac(raw) -> "Optional[float]":
@@ -985,6 +1051,23 @@ def _state_from_update_reason(raw) -> "Optional[GenericVehicle.State]":
     if token == 'UPDATE_REASON_CLAMP15_OFF':
         return GenericVehicle.State.PARKED
     return None
+
+
+# Flat-format ignition state (SEAT / CUPRA, which send no update_reason). VW's
+# catalog lists clamp_15_on, clamp_S_off, clamp_S_on_clamp_15_off and invalid:
+# terminal 15 on is ignition on, both others mean the car is parked.
+_CLAMPSTATE_STATES = {
+    'CLAMP_15_ON': GenericVehicle.State.IGNITION_ON,
+    'CLAMP_S_OFF': GenericVehicle.State.PARKED,
+    'CLAMP_S_ON_CLAMP_15_OFF': GenericVehicle.State.PARKED,
+}
+
+
+def _state_from_clampstate(raw) -> "Optional[GenericVehicle.State]":
+    """Map the flat ``clampstate`` to a vehicle state; invalid or unknown -> None."""
+    if raw is None:
+        return None
+    return _CLAMPSTATE_STATES.get(str(raw).strip().upper())
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -1826,7 +1909,7 @@ class Connector(BaseConnector):
         # Doors, windows and lights status (applies to all vehicles).
         self._map_status(vehicle, dataset, captured_at)
 
-        # Live vehicle position (EU Data Act 2.0.0, single-user vehicles only).
+        # Vehicle position (EU Data Act 2.0.0, single-user vehicles only).
         self._map_position(vehicle, dataset, captured_at)
 
         # Parking brake (0 = released, 1 = engaged). parking_brake exists on the
@@ -1841,14 +1924,18 @@ class Connector(BaseConnector):
         # starts), CLAMP15_OFF -> PARKED (it ends); other reasons leave the state
         # untouched. clamp_15.value is NOT usable: on an ID.3 Pro S it stayed
         # true (as did clamp_s and actuation CLAMP_15_ON) through deliveries
-        # whose update_reason was CLAMP15_OFF. If update_reason is absent, fall
-        # back to movement between deliveries (see _map_movement_state).
+        # whose update_reason was CLAMP15_OFF. The flat format (SEAT / CUPRA)
+        # sends no update_reason but a clampstate. With neither, fall back to
+        # movement between deliveries (see _map_movement_state).
         update_reason = dataset.value_of('update_reason')
         reason_state = _state_from_update_reason(update_reason)
+        if reason_state is None and update_reason is None:
+            clampstate = dataset.value_of('clampstate')
+            reason_state = _state_from_clampstate(clampstate)
+            if reason_state is None and clampstate is None:
+                self._map_movement_state(vehicle, dataset, captured_at)
         if reason_state is not None:
             _stamp(vehicle.state, value=reason_state, measured=captured_at)
-        elif update_reason is None:
-            self._map_movement_state(vehicle, dataset, captured_at)
 
         # Driving mode and driver presence (EU Data Act 2.0.0 single-user
         # fields). No core model; connector attributes on the vehicle.
@@ -1956,16 +2043,8 @@ class Connector(BaseConnector):
         if not _numeric(odometer):
             odometer = None
 
-        loc_valid = dataset.value_of('location_valid')
-        lat_state_raw = dataset.value_of('location.latitude.state')
-        lon_state_raw = dataset.value_of('location.longitude.state')
-        lat_state = str(lat_state_raw).strip().upper() if lat_state_raw is not None else None
-        lon_state = str(lon_state_raw).strip().upper() if lon_state_raw is not None else None
-        lat = lon = None
-        if loc_valid is not False and _measurement_valid(lat_state) and _measurement_valid(lon_state) \
-                and (loc_valid is True or (lat_state == 'VALID' and lon_state == 'VALID')):
-            lat, lon = _coord_pair(dataset.value_of('location.latitude.value'),
-                                   dataset.value_of('location.longitude.value'))
+        position = _read_position(dataset)
+        lat, lon = (position.latitude, position.longitude) if position else (None, None)
 
         if odometer is None and lat is None and lon is None:
             return
@@ -2002,41 +2081,35 @@ class Connector(BaseConnector):
 
     def _map_position(self, vehicle: "VWEudaVehicle", dataset: Dataset,
                       captured_at: "Optional[datetime]") -> None:
-        """Map the EU Data Act 2.0.0 ``location.*`` block onto vehicle.position.
+        """Map the vehicle position onto vehicle.position.
 
-        These fields are delivered only for single-user vehicles (catalog
-        availability "Single-User Vehicle Only"). ``location_valid`` and the
-        per-axis ``*.state`` enums gate the block: a false flag or an explicit
-        INVALID axis state vetoes the pin (and the altitude/heading with it).
-        Latitude/longitude arrive as integer microdegrees, altitude in
-        centimetres and heading in 0.1 degree steps (see the decoders above).
+        Delivered only for single-user vehicles (catalog availability
+        "Single-User Vehicle Only"), in the structured ``location.*`` block (ID.
+        family) or as the flat parking position (SEAT / CUPRA); see
+        POSITION_SOURCES for the fields, their fixed scales and gates.
         """
-        loc_valid = dataset.value_of('location_valid')
-        lat_state_raw = dataset.value_of('location.latitude.state')
-        lon_state_raw = dataset.value_of('location.longitude.state')
-        lat_state = str(lat_state_raw).strip().upper() if lat_state_raw is not None else None
-        lon_state = str(lon_state_raw).strip().upper() if lon_state_raw is not None else None
-        # A false location_valid flag or any non-VALID axis state (INVALID,
-        # UNSUPPORTED, ERROR) vetoes the whole block.
-        if loc_valid is False or not _measurement_valid(lat_state) or not _measurement_valid(lon_state):
+        position = _read_position(dataset)
+        if position is None:
             return
-        structured_valid = loc_valid is True or (lat_state == 'VALID' and lon_state == 'VALID')
-        lat, lon = _coord_pair(dataset.value_of('location.latitude.value'),
-                               dataset.value_of('location.longitude.value'))
-        if structured_valid and lat is not None and lon is not None:
-            _stamp(vehicle.position.latitude, value=lat, measured=captured_at, unit=LatitudeLongitude.DEGREE)
-            _stamp(vehicle.position.longitude, value=lon, measured=captured_at, unit=LatitudeLongitude.DEGREE)
-            vehicle.position.latitude.precision = 0.000001
-            vehicle.position.longitude.precision = 0.000001
-
-        if _measurement_valid(dataset.value_of('location.altitude.state')):
-            altitude = _altitude_metres(dataset.value_of('location.altitude.value'))
-            if altitude is not None:
-                _stamp(vehicle.position.altitude, value=altitude, measured=captured_at, unit=Length.M)
-        if _measurement_valid(dataset.value_of('location.heading.state')):
-            heading = _heading_degrees(dataset.value_of('location.heading.value'))
-            if heading is not None:
-                _stamp(vehicle.position.heading, value=heading, measured=captured_at, unit=Heading.DEGREE)
+        _stamp(vehicle.position.latitude, value=position.latitude, measured=captured_at,
+               unit=LatitudeLongitude.DEGREE)
+        _stamp(vehicle.position.longitude, value=position.longitude, measured=captured_at,
+               unit=LatitudeLongitude.DEGREE)
+        vehicle.position.latitude.precision = 0.000001
+        vehicle.position.longitude.precision = 0.000001
+        if position.altitude is not None:
+            _stamp(vehicle.position.altitude, value=position.altitude, measured=captured_at, unit=Length.M)
+        if position.heading is not None:
+            _stamp(vehicle.position.heading, value=position.heading, measured=captured_at, unit=Heading.DEGREE)
+        if position.position_type is not None:
+            _stamp(vehicle.position.position_type, value=position.position_type, measured=captured_at)
+        # Accuracy and parking time have no core model: connector attributes.
+        if position.accuracy is not None:
+            _stamp(_custom_attribute(vehicle.position, 'accuracy', RangeAttribute, unit=Length.M, minimum=0, precision=1),
+                   position.accuracy, measured=captured_at, unit=Length.M)
+        if position.parked_since is not None:
+            _stamp(_custom_attribute(vehicle.position, 'parked_since', DateAttribute),
+                   position.parked_since, measured=captured_at)
 
     def _map_electric(self, vehicle: VWEudaElectricVehicle, dataset: Dataset,
                       captured_at: "Optional[datetime]", drive_id: str = 'primary') -> None:

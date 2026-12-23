@@ -32,12 +32,13 @@ from carconnectivity_connectors.vw_eu_data_act.client import (
     format_login_trace,
 )
 from carconnectivity.vehicle import GenericVehicle
+from carconnectivity.position import Position
 
 from carconnectivity_connectors.vw_eu_data_act.connector import (
     Connector, _filename_timestamp, _log_euda_v2_notice, KNOWN_MAPPED_FIELDS,
     _charge_mode, _charge_mode_flat, VWEudaChargeMode,
     KEY_PRIMARY_RANGE, KEY_PRIMARY_RANGE_UNIT,
-    _altitude_metres, _heading_degrees, _coord_pair, _max_charge_current_ac,
+    POSITION_SOURCES, _coordinates, _read_position, _state_from_clampstate, _max_charge_current_ac,
     _charging_scenario_state, _reported_charge_mode, _target_reachability, _driving_mode,
     _state_from_update_reason,
     VWEudaReportedChargeMode, VWEudaTargetReachability, VWEudaDrivingMode,
@@ -4121,6 +4122,8 @@ def test_location_altitude_and_heading_respect_states(connector):
 
     garage, _ = _v2_vehicle(connector)
     connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("location_valid", "true"),
+        ("location.latitude.value", "49453367"), ("location.longitude.value", "8475959"),
         ("location.altitude.state", "ERROR"),
         ("location.heading.value", "2452"), ("location.heading.state", "VALID"),
     ))
@@ -4129,22 +4132,34 @@ def test_location_altitude_and_heading_respect_states(connector):
     assert v.position.heading.value == pytest.approx(245.2)
 
 
-def test_location_decimal_degrees_and_null_island():
-    assert _coord_pair(49.45, 8.47) == (49.45, 8.47)
-    assert _coord_pair(49453367, 8475959) == (pytest.approx(49.453367), pytest.approx(8.475959))
-    assert _coord_pair(0, 0) == (None, None)
-    assert _coord_pair(91 * 1_000_000, 8 * 1_000_000) == (None, None)
-    assert _coord_pair("x", 8) == (None, None)
+def test_coordinates_are_microdegrees_with_a_fixed_scale():
+    assert _coordinates(49453367, 8475959) == (pytest.approx(49.453367), pytest.approx(8.475959))
+    assert _coordinates(0, 0) == (None, None)
+    assert _coordinates(91 * 1_000_000, 8 * 1_000_000) == (None, None)
+    assert _coordinates("x", 8) == (None, None)
+    # No guessing from the value: plain degrees are read as microdegrees too.
+    assert _coordinates(49, 8) == (pytest.approx(0.000049), pytest.approx(0.000008))
 
 
-def test_altitude_heading_decoders():
-    assert _altitude_metres(14745) == pytest.approx(147.45)
-    assert _altitude_metres(120) == pytest.approx(120.0)
-    assert _altitude_metres("n/a") is None
-    assert _heading_degrees(2452) == pytest.approx(245.2)
-    assert _heading_degrees(90) == pytest.approx(90.0)
-    assert _heading_degrees(24520) == pytest.approx(245.2)
-    assert _heading_degrees(40000) is None
+def test_position_sources_use_one_fixed_scale_per_field():
+    """A value never picks its own unit: a car 5 m above sea level is not read
+    as 500 m, and a heading close to north is not read 10 times too large."""
+    structured, flat = POSITION_SOURCES
+    assert (structured.altitude_scale, structured.heading_scale) == (0.01, 0.1)
+    assert (flat.altitude_scale, flat.heading_scale) == (1.0, 1.0)
+
+    def position(*fields):
+        return _read_position(_v2_dataset(*fields))
+
+    low = position(("location_valid", "true"),
+                   ("location.latitude.value", "52370216"), ("location.longitude.value", "4895168"),
+                   ("location.altitude.value", "500"), ("location.heading.value", "35"))
+    assert low.altitude == pytest.approx(5.0)
+    assert low.heading == pytest.approx(3.5)
+    parked = position(("latitude", "45910576"), ("longitude", "4905809"),
+                      ("altitude", "1200"), ("direction", "3"))
+    assert parked.altitude == pytest.approx(1200.0)
+    assert parked.heading == pytest.approx(3.0)
 
 
 def test_cso_outdoor_temperature_kelvin(connector):
@@ -4515,3 +4530,78 @@ def test_all_euda_v2_log_fields_are_known(caplog):
         Connector._detect_unmapped_fields(VIN, dataset)  # pylint: disable=protected-access
     assert "New unmapped sensor" not in caplog.text
     assert len(EUDA_V2_LOG_FIELDS) == 69
+
+
+# --- position and vehicle state on real 2.0.0 exports (anonymised) ---------
+# The ID. family sends the structured location block, the SEAT / CUPRA flat
+# format a parking position and clampstate; each format keeps its own units.
+
+def _load_location_sample(name) -> Dataset:
+    path = os.path.join(os.path.dirname(__file__), f"{name}_location_sample_dataset.json")
+    with open(path, encoding="utf-8") as fh:
+        return Dataset.from_json(json.load(fh))
+
+
+@pytest.mark.parametrize("name, lat, lon, altitude, heading, state", [
+    # ID.3 2026: altitude in cm, heading in 0.1 deg, report sent on CLAMP15_OFF
+    # while clamp_15.value still says true.
+    ("id3", 49.581915, 8.737713, 144.78, 51.1, GenericVehicle.State.PARKED),
+    # ID.4 2023: UPDATE_REASON_OTHER leaves the state untouched.
+    ("id4", 49.748162, 8.015807, 249.21, 88.1, None),
+    # SEAT Leon e-HYBRID (flat): altitude in m, direction in degrees (parked
+    # facing slightly east of north), clamp_S_off.
+    ("leon_ehybrid", 45.910576, 4.905809, 118.0, 3.0, GenericVehicle.State.PARKED),
+])
+def test_location_samples_map_position_and_state(connector, name, lat, lon, altitude, heading, state):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _load_location_sample(name))  # pylint: disable=protected-access
+    v = garage.get_vehicle(VIN)
+    assert v.position.latitude.value == pytest.approx(lat)
+    assert v.position.longitude.value == pytest.approx(lon)
+    assert v.position.altitude.value == pytest.approx(altitude)
+    assert v.position.heading.value == pytest.approx(heading)
+    assert v.state.value == state
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("clamp_15_on", GenericVehicle.State.IGNITION_ON),
+    ("clamp_S_off", GenericVehicle.State.PARKED),
+    ("clamp_S_on_clamp_15_off", GenericVehicle.State.PARKED),
+    ("invalid", None),
+    (None, None),
+])
+def test_state_from_clampstate(raw, expected):
+    assert _state_from_clampstate(raw) == expected
+
+
+def test_clampstate_drives_state_without_update_reason(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(("clampstate", "clamp_15_on")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).state.value == GenericVehicle.State.IGNITION_ON
+    connector._map_dataset(VIN, _v2_dataset(("clampstate", "clamp_S_off")))  # pylint: disable=protected-access
+    assert garage.get_vehicle(VIN).state.value == GenericVehicle.State.PARKED
+
+
+def test_update_reason_wins_over_clampstate(connector):
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _v2_dataset(  # pylint: disable=protected-access
+        ("update_reason", "UPDATE_REASON_CLAMP15_OFF"), ("clampstate", "clamp_15_on")))
+    assert garage.get_vehicle(VIN).state.value == GenericVehicle.State.PARKED
+
+
+def test_flat_parking_position_extras(connector):
+    """The flat position is the parking spot: its type, accuracy (catalog
+    "Precision", m) and parking time are mapped too. The ID. block has none."""
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _load_location_sample("leon_ehybrid"))  # pylint: disable=protected-access
+    position = garage.get_vehicle(VIN).position
+    assert position.position_type.value == Position.PositionType.PARKING
+    assert position.accuracy.value == pytest.approx(8.0)
+    assert position.accuracy.unit == Length.M
+    assert position.parked_since.value == datetime(2026, 12, 22, 15, 0, 47, tzinfo=timezone.utc)
+
+    garage, _ = _v2_vehicle(connector)
+    connector._map_dataset(VIN, _load_location_sample("id3"))  # pylint: disable=protected-access
+    position = garage.get_vehicle(VIN).position
+    assert position.position_type.value is None
+    assert getattr(position, 'accuracy', None) is None

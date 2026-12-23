@@ -171,10 +171,11 @@ treats it as "no value".
 | vehicle nickname (portal vehicle list) | `vehicle.name` | without a nickname: brand plus the last 6 VIN characters (e.g. `Cupra 012345`), so Home Assistant does not name the device after the MQTT integration |
 | `mileage.value` / `mileage` / `cso_v1_vehicle_tripstatistics_total_mileage_subscribe` | `vehicle.odometer` | unit from `mileage.unit`; the `cso_v1_*` total mileage (km) is a last-resort fallback |
 | `outside_temperature` / `outdoor_temperature` / `cso_v1_drivingenvironment_outdoorTemperature_subscribe` | `vehicle.outside_temperature` | `outside_temperature` is deci-Kelvin → °C; `outdoor_temperature` (and `outdoor_temperature.outdoor_temperature`, MEB) is already °C; the `cso_v1_*` topic is Kelvin → °C; each is only used when the previous is absent |
-| `location.latitude.value` / `location.longitude.value` | `vehicle.position.latitude` / `longitude` (°) | EU Data Act 2.0.0 single-user vehicles only. Integer microdegrees ÷ 1,000,000 (e.g. 49453367 → 49.453367); gated on `location_valid` and the axis `.state` being VALID; `(0, 0)` rejected. Plain decimal degrees are passed through |
-| `location.altitude.value` | `vehicle.position.altitude` (m) | single-user only. Whole-number centimetres ÷ 100 (14745 → 147.45 m); magnitude ≤ 1000 taken as metres. Gated on its `.state`; the catalog leaves the unit blank, so this follows the observed encoding |
-| `location.heading.value` | `vehicle.position.heading` (°) | single-user only. 0..360 taken as degrees, larger values fixed-point (0.1°: 2452 → 245.2°; 0.01° also accepted). Gated on its `.state`; inferred encoding (catalog unit blank) |
-| `update_reason` | `vehicle.state` | `UPDATE_REASON_CLAMP15_ON` → `IGNITION_ON`, `UPDATE_REASON_CLAMP15_OFF` → `PARKED`; other reasons (charging, climatisation, other) leave the state untouched. `clamp_15.value` is *not* used: on an ID.3 Pro S it (and `clamp_s.value`, `actuation`) stayed `true`/`CLAMP_15_ON` through `CLAMP15_OFF` deliveries. Without `update_reason`, a movement fallback compares consecutive deliveries: odometer +1 km or position move ≥ 200 m → `IGNITION_ON`, no movement after that → `PARKED` (first delivery only sets a `PARKED` baseline) |
+| `location.latitude.value` / `location.longitude.value` (ID. family), `latitude` / `longitude` (SEAT / CUPRA parking position) | `vehicle.position.latitude` / `longitude` (°) | EU Data Act 2.0.0 single-user vehicles only. Integer microdegrees ÷ 1,000,000 in both formats (e.g. 49453367 → 49.453367); `(0, 0)` rejected. The structured block is gated on `location_valid` and the axis `.state` being VALID |
+| `location.altitude.value` (ID.), `altitude` (SEAT / CUPRA) | `vehicle.position.altitude` (m) | single-user only. One fixed scale per field: centimetres ÷ 100 for the ID. block (catalog unit blank; ID.3 14478 → 144.78 m, ID.4 24921 → 249.21 m, GPS heights), metres for the flat field (catalog unit `m`). Read only with valid coordinates |
+| `location.heading.value` (ID.), `direction` (SEAT / CUPRA) | `vehicle.position.heading` (°) | single-user only. Fixed scale per field: 0.1° for the ID. block (catalog unit blank; 511 → 51.1°, plain degrees cannot exceed 360), degrees for the flat field (catalog: "0 is North"). Read only with valid coordinates |
+| `precision`, `parking_time` (SEAT / CUPRA) | `vehicle.position.position_type` = `parking`; `vehicle.position.accuracy` (m) and `vehicle.position.parked_since` (connector attributes) | single-user only. The flat position is the parking spot (catalog cluster "Parking Data"); `precision` is "Deviation of the position in meter". The ID. block carries neither, so its position type is left unset |
+| `update_reason` (ID.), `clampstate` (SEAT / CUPRA) | `vehicle.state` | `UPDATE_REASON_CLAMP15_ON` → `IGNITION_ON`, `UPDATE_REASON_CLAMP15_OFF` → `PARKED`; other reasons (charging, climatisation, other) leave the state untouched. `clamp_15.value` is *not* used: on an ID.3 it (and `clamp_s.value`, `actuation`) stayed `true`/`CLAMP_15_ON` through `CLAMP15_OFF` deliveries. Flat-format cars send no `update_reason` but `clampstate`: `clamp_15_on` → `IGNITION_ON`, `clamp_S_off` / `clamp_S_on_clamp_15_off` → `PARKED`. With neither field, a movement fallback compares consecutive deliveries: odometer +1 km or position move ≥ 200 m → `IGNITION_ON`, no movement after that → `PARKED` (first delivery only sets a `PARKED` baseline) |
 | `driving_mode` | `vehicle.driving_mode` | connector attribute (tag `connector_custom`), no core model; `STANDARD_MODE` / `EFFICENCY_MODE_1|2` / `CURRENT_MODE` |
 | `drivers_presence` | `vehicle.drivers_presence` | connector attribute (tag `connector_custom`), no core model |
 | `boardnetBatteryVoltageIndication` | `vehicle.battery_12v_voltage` | 12 V battery voltage in volts (no unit attached: the core has none for voltage); connector attribute (tag `connector_custom`), not in the core model |
@@ -295,6 +296,33 @@ These portal fields have **no native CarConnectivity model**, so they are left a
   `instrument_cluster_time`, `consumption_value_type`, `clamp_s.*`, `location_valid` and the
   `location.*.state` / `*.value_type` companions) — identifiers, quality flags or diagnostics, no
   vehicle attribute.
+
+## Reference exports
+
+Real portal exports back the regression tests in `tests/`. They are anonymised: VIN, user and
+message identifiers are replaced, and positions are shifted. The portal uses two delivery formats,
+and both are mapped:
+
+- **structured**: dotted names such as `battery_state_report.soc` (ID. family, CUPRA Born and Raval);
+- **flat**: plain names such as `state_of_charge` (SEAT / CUPRA Leon, Caddy, plug-in hybrids).
+
+Exports from before and after EU Data Act 2.0.0 are kept side by side, so both stay supported.
+
+| File | Vehicle | Format | EU Data Act | Covers |
+|---|---|---|---|---|
+| `sample_dataset.json` | EV | structured | before 2.0.0 | first fixture |
+| `phev_sample_dataset.json` | plug-in hybrid | flat | before 2.0.0 | combustion and electric drives |
+| `id4_sample_dataset.json` | VW ID.4 (issue #33) | structured | before 2.0.0 | total range |
+| `born_full_sample_dataset.json`, `born_reduced_sample_dataset.json` | CUPRA Born (issue #38) | structured | before 2.0.0 | SoC from `battery_level_HV` |
+| `flat_timestamped_sample_dataset.json` | plug-in hybrid | flat | before 2.0.0 | per-field timestamps |
+| `meb_issue44_sample_dataset.json` | EV (issue #44) | structured | before 2.0.0 | measurement times |
+| `meb_charging_report_copies_dataset.json` | EV | structured | before 2.0.0 | charging-job report copies |
+| `leon_ehybrid_charging_sample_dataset.json` | SEAT / CUPRA Leon e-HYBRID (issue #56) | flat | before 2.0.0 | flat charging labels, plugs |
+| `caddy_diesel_sample_dataset.json` | VW Caddy 2.0 TDI | flat | before 2.0.0 | diesel |
+| `raval_sample_dataset.json` | CUPRA Raval (issue #70) | structured | before 2.0.0 | range unit, outdoor temperature |
+| `id3_location_sample_dataset.json` | VW ID.3 (2026) | structured | 2.0.0, single user | position, `update_reason` |
+| `id4_location_sample_dataset.json` | VW ID.4 (2023) | structured | 2.0.0, single user | position |
+| `leon_ehybrid_location_sample_dataset.json` | SEAT Leon e-HYBRID | flat | 2.0.0, single user | parking position, `clampstate` |
 
 ## Troubleshooting
 
