@@ -276,7 +276,15 @@ class DataPoint:
 # vs READY copy). So the copies below only stand in when nothing else is there.
 # Generic keys, for reference: soc 506cb83e, charge_power c8cb205f, charge_rate
 # 1efb6000, charge_rate_unit 9c83ccaa, remaining_charging_time_complete
-# 7405c11f, current_charge_state a08cca2b, charge_type a5fa0f82.
+# 7405c11f, current_charge_state a08cca2b, charge_type a5fa0f82, update_reason
+# 25096bfe.
+#
+# update_reason follows the same layout (catalog 2.0.0): its copies carry no
+# timestamp either, so without this entry the smallest key, a copy, won the
+# tie-break and hid the generic slot. An ID.3 delivery carried CHARGING in the
+# generic slot and OTHER in the 0a56b510 copy (#80); a CLAMP15_OFF in the
+# generic slot would have been missed the same way and left the state at
+# IGNITION_ON.
 REPORT_COPY_KEYS = {
     "battery_state_report.soc": frozenset({
         "93b55324-6628-36df-8f76-8eba797fc59c",
@@ -312,6 +320,11 @@ REPORT_COPY_KEYS = {
         "f994c025-a69f-39ae-8860-9cb9a2ea9ed8",
         "b942e990-6a4e-351b-81ce-84e27d13d97a",
         "33bb1490-adbb-3a14-9abf-e68417d46f0b",
+    }),
+    "update_reason": frozenset({
+        "0a56b510-44b9-3ee9-9274-7988c60bd87d",
+        "76ef7fdd-77c8-3559-901c-1c62370528fe",
+        "770793a8-6cc8-37ee-b395-162b5fa094d4",
     }),
 }
 

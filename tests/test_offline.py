@@ -4504,6 +4504,51 @@ def test_other_update_reasons_leave_state_unchanged(connector):
         assert v.state.value == GenericVehicle.State.IGNITION_ON
 
 
+# update_reason keys from the VW catalog 2.0.0: one generic slot, three copies.
+UPDATE_REASON_GENERIC = "25096bfe-96e0-3bcc-8c78-5ed5b72d5399"
+UPDATE_REASON_COPY = "0a56b510-44b9-3ee9-9274-7988c60bd87d"
+
+
+def _update_reason_dataset(**slots) -> Dataset:
+    """Dataset carrying update_reason under the given keys (no timestamps, as delivered)."""
+    data = [{"key": "v2-base", "dataFieldName": "battery_state_report.soc", "value": "50"}]
+    data += [{"key": key, "dataFieldName": "update_reason", "value": value} for key, value in slots.values()]
+    return Dataset.from_json({"vin": VIN, "Data": data})
+
+
+def test_update_reason_reads_the_generic_slot_before_its_copies():
+    """Two ID.3 deliveries from 26 Dec 2026 (#80), verbatim update_reason entries.
+    The copy's key sorts first, so it used to win the tie-break."""
+    payload_a = _update_reason_dataset(copy=(UPDATE_REASON_COPY, "UPDATE_REASON_OTHER"),
+                                       generic=(UPDATE_REASON_GENERIC, "UPDATE_REASON_CHARGING"))
+    assert payload_a.value_of("update_reason") == "UPDATE_REASON_CHARGING"
+    payload_b = _update_reason_dataset(generic=(UPDATE_REASON_GENERIC, "UPDATE_REASON_OTHER"),
+                                       copy=(UPDATE_REASON_COPY, "UPDATE_REASON_OTHER"))
+    assert payload_b.value_of("update_reason") == "UPDATE_REASON_OTHER"
+
+
+def test_update_reason_copy_does_not_hide_clamp15_off(connector):
+    """A CLAMP15_OFF in the generic slot ends the trip even when a copy says OTHER."""
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _update_reason_dataset(  # pylint: disable=protected-access
+        generic=(UPDATE_REASON_GENERIC, "UPDATE_REASON_CLAMP15_ON")))
+    v = garage.get_vehicle(VIN)
+    assert v.state.value == GenericVehicle.State.IGNITION_ON
+
+    connector._map_dataset(VIN, _update_reason_dataset(  # pylint: disable=protected-access
+        copy=(UPDATE_REASON_COPY, "UPDATE_REASON_OTHER"),
+        generic=(UPDATE_REASON_GENERIC, "UPDATE_REASON_CLAMP15_OFF")))
+    assert v.state.value == GenericVehicle.State.PARKED
+
+
+def test_update_reason_copy_stands_in_without_the_generic_slot(connector):
+    """A copy is still read when the generic slot is missing from a delivery."""
+    garage, _ = _v2_vehicle(connector, VWEudaVehicle)
+    connector._map_dataset(VIN, _update_reason_dataset(  # pylint: disable=protected-access
+        copy=(UPDATE_REASON_COPY, "UPDATE_REASON_CLAMP15_OFF")))
+    assert garage.get_vehicle(VIN).state.value == GenericVehicle.State.PARKED
+
+
 def test_clamp_fields_do_not_drive_vehicle_state(connector):
     """clamp_15/clamp_s/actuation stayed true during CLAMP15_OFF periods, so
     they must not set IGNITION_ON when update_reason says otherwise/absent."""
