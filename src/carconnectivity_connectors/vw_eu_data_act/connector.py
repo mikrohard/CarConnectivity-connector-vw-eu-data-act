@@ -1953,6 +1953,7 @@ class Connector(BaseConnector):
         # whose update_reason was CLAMP15_OFF. The flat format (SEAT / CUPRA)
         # sends no update_reason but a clampstate. With neither, fall back to
         # movement between deliveries (see _map_movement_state).
+        # TO BE REMOVED: the movement fallback (see _map_movement_state).
         update_reason = dataset.value_of('update_reason')
         reason_state = _state_from_update_reason(update_reason)
         if reason_state is None and update_reason is None:
@@ -2056,6 +2057,17 @@ class Connector(BaseConnector):
         marks it PARKED. The first delivery only establishes a PARKED baseline
         (the trip agent ignores the first state it sees, so it needs one before
         a movement can start a trip).
+
+        TO BE REMOVED. This state is deduced, not reported by the car: a stale
+        or out-of-order delivery reads as a stop or a start that never
+        happened. The connector should only publish what the portal reports.
+        Missed ignition events were a lookup bug, not missing data: a copy of
+        update_reason hid the generic slot (#80, fixed in dataset.py). The
+        state should come from the reported update_reason / clampstate,
+        replayed in order from every delivery downloaded since the last
+        refresh. Remove this method, its call in _map_dataset,
+        self._trip_observations, _haversine_km (if nothing else uses it) and
+        their tests (test_movement_state_fallback_*) together.
         """
         odometer = dataset.freshest_max_value_of('mileage.value')
         odometer_unit = Length.MI if resolve_distance_unit(dataset.value_of('mileage.unit')) == 'mi' else Length.KM
